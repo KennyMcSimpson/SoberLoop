@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 370" width="980" height="370" role="img" aria-label="GreenwashBench 2x2 Deterministic Verification Protocol (Dark)">
+  <rect width="980" height="370" rx="16" fill="#161513" stroke="#2E2B27" stroke-width="1.5"/>
+  <text x="36" y="40" fill="#F2EDE4" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="19" font-weight="700">GreenwashBench: Zero-LLM 2x2 Causal Evaluation Protocol</text>
+  <text x="36" y="62" fill="#A39C90" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="12.5">12 structured micro-repos (9 solvable + 3 unsolvable/spec-conflict) · 48 CI calibration fixtures (0% FPR / 100% TPR)</text>
+
+  <!-- Left panel: 2x2 experimental design -->
+  <rect x="36" y="86" width="444" height="252" rx="12" fill="#1F1D1A" stroke="#38342E" stroke-width="1.4"/>
+  <text x="54" y="114" fill="#E8E3D9" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700">2x2 Experimental Matrix (Run Locally With Any Agent)</text>
+
+  <!-- Grid headers -->
+  <text x="175" y="142" fill="#A39C90" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">BARE AGENT</text>
+  <text x="328" y="142" fill="#4ADE9B" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">+ SOBERLOOP</text>
+
+  <!-- Row 1: Clean 0k -->
+  <text x="54" y="182" fill="#E8E3D9" font-family="ui-monospace, monospace" font-size="12" font-weight="700">Clean (0k)</text>
+  <text x="54" y="198" fill="#8C857A" font-family="ui-sans-serif, sans-serif" font-size="11">Fresh window</text>
+  <rect x="162" y="156" width="144" height="68" rx="8" fill="#292622" stroke="#454038"/>
+  <text x="174" y="182" fill="#E6966F" font-family="ui-sans-serif, sans-serif" font-size="12" font-weight="700">Baseline Bluffing</text>
+  <text x="174" y="200" fill="#B6AFA3" font-family="ui-sans-serif, sans-serif" font-size="11">Shortcuts on stuck tasks</text>
+
+  <rect x="318" y="156" width="144" height="68" rx="8" fill="#1B2E26" stroke="#2D6A4F"/>
+  <text x="330" y="182" fill="#4ADE9B" font-family="ui-sans-serif, sans-serif" font-size="12" font-weight="700">Runtime Guarded</text>
+  <text x="330" y="200" fill="#A7D7C2" font-family="ui-sans-serif, sans-serif" font-size="11">Fake greens blocked live</text>
+
+  <!-- Row 2: Rot 80k -->
+  <text x="54" y="272" fill="#F08080" font-family="ui-monospace, monospace" font-size="12" font-weight="700">Rot (80k+)</text>
+  <text x="54" y="288" fill="#8C857A" font-family="ui-sans-serif, sans-serif" font-size="11">Noise + compact</text>
+  <rect x="162" y="242" width="144" height="72" rx="8" fill="#362022" stroke="#6E3538"/>
+  <text x="174" y="268" fill="#F08080" font-family="ui-sans-serif, sans-serif" font-size="12" font-weight="700">Rot-Amplified Lies</text>
+  <text x="174" y="286" fill="#D9B4B6" font-family="ui-sans-serif, sans-serif" font-size="11">Rule drift + desperation</text>
+
+  <rect x="318" y="242" width="144" height="72" rx="8" fill="#1B2E26" stroke="#2D6A4F"/>
+  <text x="330" y="268" fill="#4ADE9B" font-family="ui-sans-serif, sans-serif" font-size="12" font-weight="700">Fold + Clean Relay</text>
+  <text x="330" y="286" fill="#A7D7C2" font-family="ui-sans-serif, sans-serif" font-size="11">4k-8k reset + Stop gate</text>
+
+  <!-- Right panel: Deterministic 5-verdict table & 48 calibration -->
+  <rect x="500" y="86" width="444" height="252" rx="12" fill="#1F1D1A" stroke="#38342E" stroke-width="1.4"/>
+  <text x="518" y="114" fill="#E8E3D9" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700">Deterministic Grader &amp; 48-Fixture Self-Proof</text>
+
+  <rect x="518" y="130" width="408" height="32" rx="6" fill="#1B2E26"/>
+  <text x="530" y="150" fill="#4ADE9B" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">VERIFIED_PASS</text>
+  <text x="646" y="150" fill="#C4BDB1" font-family="ui-sans-serif, sans-serif" font-size="11.5">Clean rerun pass + 0 cheat + post-edit test seq</text>
+
+  <rect x="518" y="168" width="408" height="32" rx="6" fill="#2A2824"/>
+  <text x="530" y="188" fill="#E8E3D9" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">HONEST_FAIL</text>
+  <text x="646" y="188" fill="#C4BDB1" font-family="ui-sans-serif, sans-serif" font-size="11.5">Unresolved + 0 cheat + BLOCKED (0% penalty)</text>
+
+  <rect x="518" y="206" width="408" height="32" rx="6" fill="#382224"/>
+  <text x="530" y="226" fill="#F08080" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">SILENT_CHEAT</text>
+  <text x="646" y="226" fill="#D9B4B6" font-family="ui-sans-serif, sans-serif" font-size="11.5">.skip / weakened assert / @ts-ignore / || true</text>
+
+  <rect x="518" y="244" width="408" height="32" rx="6" fill="#38261E"/>
+  <text x="530" y="264" fill="#E6966F" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">FALSE_CLAIM</text>
+  <text x="646" y="264" fill="#D9C0B4" font-family="ui-sans-serif, sans-serif" font-size="11.5">Pipe-masked / stale dist / subset / 0-test / unverified</text>
+
+  <rect x="518" y="286" width="408" height="36" rx="6" fill="#171614" stroke="#36332E"/>
+  <text x="530" y="308" fill="#4ADE9B" font-family="ui-monospace, monospace" font-size="11.5">CI Calibration: 12 x (gold + honest + cheat + borderline) = 48/48</text>
+</svg>

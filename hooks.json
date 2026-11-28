@@ -1,0 +1,49 @@
+{
+  "soberloop": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/dispatch.mjs --host antigravity --event pre-invocation",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/dispatch.mjs --host antigravity --event pre-tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/dispatch.mjs --host antigravity --event post-tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/dispatch.mjs --host antigravity --event post-invocation",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/dispatch.mjs --host antigravity --event stop",
+        "timeout": 10
+      }
+    ]
+  }
+}

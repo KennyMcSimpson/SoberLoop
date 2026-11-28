@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="SoberLoop Logo">
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="#171614" stroke="#36332E" stroke-width="2.5"/>
+  <!-- Outer steady loop ring -->
+  <path d="M 64 24 A 40 40 0 1 1 28.4 82.2" fill="none" stroke="#E8E3D9" stroke-width="7.5" stroke-linecap="round"/>
+  <path d="M 28.4 45.8 A 40 40 0 0 1 64 24" fill="none" stroke="#2D9C6F" stroke-width="7.5" stroke-linecap="round"/>
+  <!-- Loop arrow tip -->
+  <polygon points="62,15 76,24 62,33" fill="#2D9C6F"/>
+  <!-- Inner verification shield check -->
+  <path d="M 64 42 L 84 50 V 66 C 84 78.5 75.5 88.2 64 92 C 52.5 88.2 44 78.5 44 66 V 50 Z" fill="#211F1C" stroke="#D47A57" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M 55 66.5 L 61.5 73 L 74.5 59.5" fill="none" stroke="#2D9C6F" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

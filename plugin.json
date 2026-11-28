@@ -1,0 +1,15 @@
+{
+  "name": "soberloop",
+  "displayName": "SoberLoop",
+  "version": "0.1.0",
+  "description": "Zero-LLM runtime hygiene for AI coding agents: lossless command folding, anti-fake-green Stop verification gate, human-pinned invariants, oscillation probes, and constant-budget /fork relay.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/fork",
+    "/gate stats",
+    "/pin"
+  ],
+  "author": "KennyMcSimpson",
+  "homepage": "https://github.com/KennyMcSimpson/SoberLoop#readme",
+  "repository": "https://github.com/KennyMcSimpson/SoberLoop"
+}

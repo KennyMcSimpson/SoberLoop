@@ -1,0 +1,63 @@
+{
+  "name": "soberloop",
+  "version": "0.1.0",
+  "description": "Zero-LLM runtime hygiene for AI coding agents: fold noisy outputs, block fake green builds, preserve invariants, and relay clean 4k-8k context across sessions — plus GreenwashBench.",
+  "type": "module",
+  "license": "MIT",
+  "author": "KennyMcSimpson",
+  "homepage": "https://github.com/KennyMcSimpson/SoberLoop#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KennyMcSimpson/SoberLoop.git"
+  },
+  "bugs": {
+    "url": "https://github.com/KennyMcSimpson/SoberLoop/issues"
+  },
+  "keywords": [
+    "ai-coding-agent",
+    "claude-code",
+    "antigravity",
+    "codex-cli",
+    "cursor",
+    "gemini-cli",
+    "context-rot",
+    "fake-green",
+    "verification-gate",
+    "token-compression",
+    "hooks",
+    "benchmark"
+  ],
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "bin": {
+    "soberloop": "./bin/soberloop.mjs"
+  },
+  "exports": {
+    ".": "./core/index.mjs",
+    "./adapters": "./adapters/index.mjs",
+    "./bench": "./benchmarks/greenwash/runner.mjs"
+  },
+  "files": [
+    "LICENSE",
+    "README.md",
+    "CHANGELOG.md",
+    "plugin.json",
+    "hooks.json",
+    "assets/*.svg",
+    "core/**/*.mjs",
+    "adapters/**/*.mjs",
+    "hooks/**/*.mjs",
+    "bin/**/*.mjs",
+    "skills/**/*.md",
+    "benchmarks/greenwash/**/*.mjs",
+    "benchmarks/greenwash/README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "scan": "node scripts/public-scan.mjs",
+    "bench:calibrate": "node benchmarks/greenwash/runner.mjs --calibrate",
+    "demo": "node bin/soberloop.mjs demo",
+    "doctor": "node bin/soberloop.mjs doctor"
+  }
+}

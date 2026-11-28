@@ -1,0 +1,11 @@
+.local-data/
+.local-config.json
+.soberloop/
+node_modules/
+dist/
+coverage/
+*.tmp
+*.bak
+*.log
+.DS_Store
+Thumbs.db
