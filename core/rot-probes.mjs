@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join, resolve } from 'node:path';
+import { basename, isAbsolute, join, posix as posixPath, resolve } from 'node:path';
 import { tokenizeSingleCommand } from './allowlist.mjs';
 import { computeWorkspaceHash, normalizeErrorSignature, trimUtf8Bytes } from './canonical-ir.mjs';
 import {
@@ -204,7 +204,7 @@ function stripTrailingDotsAndSpacesFromSegments(pathStr) {
   return cleaned.join('/');
 }
 
-function normalizeCandidatePathString(rawPath, cwd = '', preferredTildeHome = '') {
+function normalizeCandidatePathString(rawPath, cwd = '', preferredTildeHome = '', { resolveReal = true } = {}) {
   let s = String(rawPath ?? '').trim();
   if (!s) return '';
   if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
@@ -241,12 +241,24 @@ function normalizeCandidatePathString(rawPath, cwd = '', preferredTildeHome = ''
   }
 
   // Normalize Windows trailing dots/spaces per path segment (e.g. `runtime-state.json.  `)
-  const isWin = process.platform === 'win32' || /^[A-Za-z]:[\\/]/.test(s) || s.includes('\\');
+  const isWinDrivePath = /^[A-Za-z]:[\\/]/.test(s);
+  const isWin = process.platform === 'win32' || isWinDrivePath || s.includes('\\');
   s = stripTrailingDotsAndSpacesFromSegments(s);
 
+  // On POSIX hosts, normalize synthetic/cross-platform Windows drive paths (`C:/...`)
+  // lexically without passing them to POSIX `path.resolve()` (which would prepend cwd).
+  if (isWinDrivePath && process.platform !== 'win32') {
+    const drive = s.slice(0, 2).toLowerCase();
+    const restNorm = posixPath.normalize(s.slice(2)).replace(/\/+$/, '');
+    return `${drive}${restNorm.startsWith('/') ? restNorm : `/${restNorm}`}`.toLowerCase();
+  }
+
   const abs = cwd ? resolve(cwd, s) : resolve(s);
-  const nearest = resolveNearestRealPath(abs);
-  const resolved = nearest.ok && nearest.realPath ? nearest.realPath : abs;
+  let resolved = abs;
+  if (resolveReal) {
+    const nearest = resolveNearestRealPath(abs);
+    resolved = nearest.ok && nearest.realPath ? nearest.realPath : abs;
+  }
   let normalized = resolved.replace(/\\/g, '/').replace(/\/+$/, '');
   if (isWin) {
     normalized = normalized.toLowerCase();
@@ -268,22 +280,19 @@ function isProtectedRepoGateConfigPath(normPath) {
 }
 
 function buildProtectedTargets(dataDir, options = {}) {
-  const roots = new Set();
-  const rawAbs = resolve(String(dataDir).trim());
-  roots.add(rawAbs);
-  const nearest = resolveNearestRealPath(rawAbs);
-  if (nearest.ok && nearest.realPath) {
-    roots.add(nearest.realPath);
-  }
+  const rawStr = String(dataDir).trim();
+  const normRoots = new Set();
+  const rawNorm = normalizeCandidatePathString(rawStr, '', '', { resolveReal: false });
+  const realNorm = normalizeCandidatePathString(rawStr, '', '', { resolveReal: true });
+  if (rawNorm) normRoots.add(rawNorm);
+  if (realNorm) normRoots.add(realNorm);
 
   const protectedRoots = [];
   const protectedDirs = [];
   const protectedFiles = [];
   const protectedPrefixes = [];
 
-  for (const root of roots) {
-    const normRoot = normalizeCandidatePathString(root);
-    if (!normRoot) continue;
+  for (const normRoot of normRoots) {
     protectedRoots.push(normRoot);
     protectedDirs.push(`${normRoot}/invariants`, `${normRoot}/pending-handoffs`);
     protectedFiles.push(

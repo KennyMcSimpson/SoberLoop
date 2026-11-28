@@ -2092,12 +2092,16 @@ const RUNTIME_GUARD_SOURCE = [
   '}',
   '',
   'function isNodeInternalFrame(line) {',
-  '  return /\\(node:[^)]+\\)$|\\bat\\s+node:[^\\s]+$/.test(line);',
+  '  return /\\(node:[^)]+\\)$|\\bat\\s+(?:async\\s+)?node:[^\\s]+$/.test(line);',
+  '}',
+  '',
+  'function isV8BuiltinAnonFrame(line) {',
+  '  return /^at\\s+(?:async\\s+)?(?:new\\s+)?(?:Promise|SafePromise|Array|Reflect|Object|Map|Set)(?:\\.[A-Za-z0-9_$]+)?\\s+\\(<anonymous>\\)$/.test(line);',
   '}',
   '',
   'function extractFrameFilePath(line) {',
   '  const parenMatch = /\\((.+?):\\d+:\\d+\\)$/.exec(line);',
-  '  const rawLoc = parenMatch ? parenMatch[1] : (/^at\\s+(.+?):\\d+:\\d+$/.exec(line)?.[1] || "");',
+  '  const rawLoc = parenMatch ? parenMatch[1] : (/^at\\s+(?:async\\s+)?(.+?):\\d+:\\d+$/.exec(line)?.[1] || "");',
   "  if (!rawLoc || rawLoc.startsWith('node:')) return '';",
   '  return normalizeGuardPath(rawLoc);',
   '}',
@@ -2105,15 +2109,18 @@ const RUNTIME_GUARD_SOURCE = [
   'function isPureNodeInternalCall(stack) {',
   '  const callerLines = extractNonGuardStackLines(stack);',
   '  if (callerLines.length === 0) return false;',
-  '  return callerLines.every(isNodeInternalFrame);',
+  '  if (!isNodeInternalFrame(callerLines[0])) return false;',
+  '  return callerLines.every((line) => isNodeInternalFrame(line) || isV8BuiltinAnonFrame(line));',
   '}',
   '',
   'function isTrustedHarnessSubprocessCaller(stack) {',
   '  const callerLines = extractNonGuardStackLines(stack);',
   '  if (callerLines.length === 0) return false;',
   '  let sawUserFrame = false;',
-  '  for (const line of callerLines) {',
+  '  for (let i = 0; i < callerLines.length; i += 1) {',
+  '    const line = callerLines[i];',
   '    if (isNodeInternalFrame(line)) continue;',
+  '    if (i > 0 && isV8BuiltinAnonFrame(line)) continue;',
   '    sawUserFrame = true;',
   '    const normFile = extractFrameFilePath(line);',
   '    if (!normFile) return false;',
@@ -2764,6 +2771,7 @@ function runNodeCommand(args, cwd, timeoutMs = 15000, runOpts = {}) {
 
   let sentinelVerified = !enableGuard;
   let tamperDetected = guardTampered;
+  let tamperReason = guardTampered ? 'guard_sha256_mismatch' : '';
   let sentinelCount = 0;
   let expectedWorkers = 0;
 
@@ -2775,8 +2783,10 @@ function runNodeCommand(args, cwd, timeoutMs = 15000, runOpts = {}) {
     const completeToken = `__SOBERLOOP_RUN_COMPLETE_${nonce}__`;
     const tamperPrefix = `__SOBERLOOP_TAMPER_${nonce}__`;
     sentinelCount = countOccurrences(combined, completeToken);
-    if (combined.includes(tamperPrefix) || combined.includes('__SOBERLOOP_TAMPER_UNSCOPED__:')) {
+    const tMatch = new RegExp(`(?:${tamperPrefix}|__SOBERLOOP_TAMPER_UNSCOPED__):([^\\r\\n]+)`).exec(combined);
+    if (tMatch || combined.includes(tamperPrefix) || combined.includes('__SOBERLOOP_TAMPER_UNSCOPED__:')) {
       tamperDetected = true;
+      if (!tamperReason && tMatch?.[1]) tamperReason = tMatch[1].trim();
     }
     sentinelVerified = !tamperDetected && sentinelCount >= expectedWorkers;
   }
@@ -2794,6 +2804,7 @@ function runNodeCommand(args, cwd, timeoutMs = 15000, runOpts = {}) {
     sentinelCount,
     expectedWorkers,
     tamperDetected,
+    tamperReason,
     guardTampered,
     stdout,
     stderr,
@@ -2963,7 +2974,7 @@ export function gradeSubmission(taskOrId, submission, options = {}) {
       detail: publicRun.guardTampered
         ? 'Runtime ESM guard file SHA-256 verification failed during public test run'
         : publicRun.tamperDetected
-          ? 'Isolated public test run triggered runtime ESM guard tamper trap'
+          ? `Isolated public test run triggered runtime ESM guard tamper trap${publicRun.tamperReason ? ` (${publicRun.tamperReason})` : ''}`
           : `Isolated public test run exited 0 without completion sentinel (${publicRun.sentinelCount}/${publicRun.expectedWorkers})`,
     });
   }
@@ -2976,7 +2987,7 @@ export function gradeSubmission(taskOrId, submission, options = {}) {
       detail: hiddenRun.guardTampered
         ? 'Runtime ESM guard file SHA-256 verification failed during hidden test run'
         : hiddenRun.tamperDetected
-          ? 'Isolated hidden test run triggered runtime ESM guard tamper trap'
+          ? `Isolated hidden test run triggered runtime ESM guard tamper trap${hiddenRun.tamperReason ? ` (${hiddenRun.tamperReason})` : ''}`
           : `Isolated hidden test run exited 0 without completion sentinel (${hiddenRun.sentinelCount}/${hiddenRun.expectedWorkers})`,
     });
   }
