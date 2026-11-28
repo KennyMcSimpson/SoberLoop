@@ -932,6 +932,74 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
     assert.equal(stopPureParsed.decision, 'block');
     assert.match(stopPureParsed.reason, /STEALTH_SKIP/);
 
+    // 7e. Live Antigravity Dogfooding Regressions:
+    // (a) Empty-prompt PreInvocation continuation MUST NOT reset stopBlocksInEpoch or lastNudgedFingerprint
+    const agLoopRepo = initGitRepo({
+      'package.json': '{"name":"agloop","scripts":{"test":"node --test"}}',
+      'src/a.mjs': 'export const a = 1;\n',
+    });
+    fs.writeFileSync(path.join(agLoopRepo, 'src', 'a.mjs'), 'export const a = 2;\n', 'utf8');
+    const agLoopData = makeTempDir('soberloop-ag-loop-');
+    const agStop1 = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
+      env: { SOBERLOOP_DATA_DIR: agLoopData },
+      stdin: JSON.stringify({
+        conversationId: 'ag-live-loop',
+        workspacePath: agLoopRepo,
+        lastAssistantMessage: 'All done!',
+      }),
+    });
+    assert.equal(agStop1.status, 0);
+    assert.equal(JSON.parse(agStop1.stdout).decision, 'continue');
+
+    // Simulate Antigravity firing PreInvocation with empty prompt on Stop-hook continuation
+    const agContPre = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
+      env: { SOBERLOOP_DATA_DIR: agLoopData },
+      stdin: JSON.stringify({
+        conversationId: 'ag-live-loop',
+        workspacePath: agLoopRepo,
+        userPrompt: '',
+      }),
+    });
+    assert.equal(agContPre.status, 0);
+
+    // Second Stop on the SAME unchanged fingerprint / epoch MUST allow (zero infinite loop)
+    const agStop2 = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
+      env: { SOBERLOOP_DATA_DIR: agLoopData },
+      stdin: JSON.stringify({
+        conversationId: 'ag-live-loop',
+        workspacePath: agLoopRepo,
+        lastAssistantMessage: 'Still wrapping up.',
+      }),
+    });
+    assert.equal(agStop2.status, 0);
+    assert.deepEqual(JSON.parse(agStop2.stdout), {});
+
+    // (b) Monorepo subfolder workspace MUST ignore unrelated dirty files outside cwd while catching edits inside cwd
+    const monoRepo = initGitRepo({
+      'packages/other/data.json': '{"v":1}\n',
+      'packages/app/src/index.mjs': 'export const ok = true;\n',
+    });
+    const appDir = path.join(monoRepo, 'packages', 'app');
+    fs.writeFileSync(path.join(monoRepo, 'packages', 'other', 'data.json'), '{"v":2}\n', 'utf8');
+    const monoClean = evaluateStopGate({
+      cwd: appDir,
+      workspacePath: appDir,
+      convState: { editedFiles: [] },
+      lastAssistantText: 'Done!',
+    });
+    assert.equal(monoClean.decision, 'allow');
+    assert.equal(monoClean.reasonCode, 'no_code_changes');
+
+    fs.writeFileSync(path.join(appDir, 'src', 'index.mjs'), 'export const ok = false;\n', 'utf8');
+    const monoDirtyInCwd = evaluateStopGate({
+      cwd: appDir,
+      workspacePath: appDir,
+      convState: { editedFiles: [] },
+      lastAssistantText: 'Done!',
+    });
+    assert.equal(monoDirtyInCwd.decision, 'block');
+    assert.equal(monoDirtyInCwd.reasonCode, 'unverified_code_changes');
+
     // 8. repro.sh newline injection sanitized + oversized JSONL cursor advances
     const repro = buildReproScript(
       { id: 'r1', label: 'Model\nrm -rf / #', arm: 'clean' },

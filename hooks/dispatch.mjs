@@ -844,6 +844,11 @@ function handlePreInvocation(adapter, norm, config, dataDir) {
     }
   }
 
+  // Only a non-duplicate invocation carrying a real non-empty human prompt starts a new epoch.
+  // Stop-hook continuations / system resumes on Antigravity fire PreInvocation with empty prompt
+  // and MUST NOT reset `stopBlocksInEpoch` or `lastNudgedFingerprint` (prevents infinite stop loops).
+  const isGenuineNewHumanTurn = !isDuplicate && Boolean(promptTrimmed);
+
   // Persist epoch advancement, transcript cursor, and compaction/watermark updates
   let activeConvDispatch = prevConv;
   if (convId) {
@@ -859,7 +864,7 @@ function handlePreInvocation(adapter, norm, config, dataDir) {
           recentContextTokens: tailResult.recentContextTokens || [],
         };
       }
-      if (!isDuplicate) {
+      if (isGenuineNewHumanTurn) {
         entry.epochCounter += 1;
         entry.epochId = `epoch-${entry.epochCounter}`;
         entry.stopBlocksInEpoch = 0;
@@ -907,14 +912,14 @@ function handlePreInvocation(adapter, norm, config, dataDir) {
         if (latestContextTokens > 0) {
           c.contextWatermark = Math.max(c.contextWatermark || 0, latestContextTokens);
         }
-        if (!isDuplicate) {
+        if (isGenuineNewHumanTurn) {
           c.lastNudgedFingerprint = '';
           c.lastNudgeTier = 0;
         }
         c.updatedAt = stamp;
         rt.conversations[convId] = c;
       });
-    } else if (!isDuplicate && promptTrimmed) {
+    } else if (isGenuineNewHumanTurn) {
       // Clear previous epoch nudge fingerprint on genuine new human turn
       const existingRt = getConversationRuntime(dataDir, convId);
       if (existingRt && existingRt.lastNudgedFingerprint) {
@@ -932,7 +937,7 @@ function handlePreInvocation(adapter, norm, config, dataDir) {
 
   // Mechanical persistence for explicit human `/pin ...` input
   let pinNotice = '';
-  if (!isDuplicate && /^\/pin(?:\s+|$)/i.test(promptTrimmed)) {
+  if (isGenuineNewHumanTurn && /^\/pin(?:\s+|$)/i.test(promptTrimmed)) {
     pinNotice = handleHumanPinCommand(dataDir, workspacePath, promptTrimmed) || '';
   }
 

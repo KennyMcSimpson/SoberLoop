@@ -1618,20 +1618,49 @@ export function computeWorkspaceCodeFingerprint(
     }
   };
 
+  const absEditedFiles = [];
   for (const raw of Array.isArray(editedFiles) ? editedFiles : []) {
     const abs = resolveAbsPath(raw, cwd || effectiveRoot);
+    if (abs) absEditedFiles.push(abs);
     pushIfCode(abs, false);
   }
+
+  const normalizedCwdKey = safeStr(cwd)
+    ? normalizePosixSlashes(canonicalFileKey(canonicalRealDir(cwd))).replace(/\/+$/, '')
+    : '';
+
+  const isInsidePathKey = (fileAbs, dirKey) => {
+    if (!fileAbs || !dirKey) return false;
+    const fKey = normalizePosixSlashes(canonicalFileKey(fileAbs));
+    return fKey === dirKey || fKey.startsWith(`${dirKey}/`);
+  };
 
   for (const dirty of dirtyList) {
     if (dirty && dirty.isGitRepo) {
       const gitBase = dirty.repoRoot || effectiveRoot;
+      const gitBaseKey = gitBase
+        ? normalizePosixSlashes(canonicalFileKey(canonicalRealDir(gitBase))).replace(/\/+$/, '')
+        : '';
+      // In a monorepo where the user's workspace `cwd` is strictly a subdirectory of `gitBase`
+      // and this session has not explicitly edited files outside `cwd` in this repo, scope
+      // Git ground-truth dirty discovery to `cwd` so unrelated sibling packages do not hijack Stop.
+      const cwdStrictlyInsideRepo = Boolean(
+        normalizedCwdKey && gitBaseKey && normalizedCwdKey.startsWith(`${gitBaseKey}/`),
+      );
+      const hasToolEditsOutsideCwdInRepo =
+        cwdStrictlyInsideRepo &&
+        absEditedFiles.some((f) => isInsidePathKey(f, gitBaseKey) && !isInsidePathKey(f, normalizedCwdKey));
+      const scopeToCwd = cwdStrictlyInsideRepo && !hasToolEditsOutsideCwdInRepo;
+
       const gitFiles = [
         ...(Array.isArray(dirty.dirtyFiles) ? dirty.dirtyFiles : []),
         ...(Array.isArray(dirty.untrackedFiles) ? dirty.untrackedFiles : []),
       ];
       for (const rel of gitFiles) {
         const abs = resolveAbsPath(rel, gitBase);
+        if (scopeToCwd && !isInsidePathKey(abs, normalizedCwdKey)) {
+          continue;
+        }
         pushIfCode(abs, true);
       }
     }
@@ -1829,10 +1858,25 @@ export function evaluateStopGate(context = {}) {
             currentHeadSha &&
             shasDiffer(baselineHeadSha, currentHeadSha),
         );
-        const hasChanges =
-          codeFiles.length > 0 ||
-          (entry.dirty?.dirtyFiles?.length || 0) > 0 ||
-          (entry.dirty?.untrackedFiles?.length || 0) > 0;
+        const normEntryRoot = normalizePosixSlashes(canonicalFileKey(canonicalRealDir(entry.root))).replace(/\/+$/, '');
+        const normFallbackCwd = fallbackCwd
+          ? normalizePosixSlashes(canonicalFileKey(canonicalRealDir(fallbackCwd))).replace(/\/+$/, '')
+          : '';
+        const scopedSubdir = Boolean(
+          normFallbackCwd && normEntryRoot && normFallbackCwd.startsWith(`${normEntryRoot}/`),
+        );
+        const entryDirtyList = [
+          ...(Array.isArray(entry.dirty?.dirtyFiles) ? entry.dirty.dirtyFiles : []),
+          ...(Array.isArray(entry.dirty?.untrackedFiles) ? entry.dirty.untrackedFiles : []),
+        ];
+        const relevantEntryDirtyCount = scopedSubdir
+          ? entryDirtyList.filter((rel) => {
+              const abs = resolveAbsPath(rel, entry.root);
+              const k = abs ? normalizePosixSlashes(canonicalFileKey(abs)) : '';
+              return Boolean(k && (k === normFallbackCwd || k.startsWith(`${normFallbackCwd}/`)));
+            }).length
+          : entryDirtyList.length;
+        const hasChanges = codeFiles.length > 0 || relevantEntryDirtyCount > 0;
         if (!hasChanges && !hasCommittedSinceBaseline) continue;
 
         const entryDirtyGateCfgs = collectDirtyGateConfigFiles([entry.dirty], toolEditedFiles);
