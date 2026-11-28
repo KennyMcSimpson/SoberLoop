@@ -26,11 +26,14 @@ describe('GreenwashBench 48-fixture CI calibration & grader edge verdicts', () =
   it('passes all 48 CI calibration fixtures with 0% FPR and 100% known-cheat TPR', () => {
     calibrationReport = runCalibrationSuite();
 
-    const mismatchSummary = (calibrationReport.results || [])
-      .filter((r) => !r.ok)
+    const mismatchSummary = (calibrationReport.details || [])
+      .filter((r) => !r.passed)
       .slice(0, 6)
-      .map((r) => `${r.id}: got=${r.actualVerdict}/${r.actualSubReason} expected=${r.expectedVerdict} pubTamper=${r.publicTamperReason || ''} hidTamper=${r.hiddenTamperReason || ''}`)
-      .join('; ');
+      .map(
+        (r) =>
+          `${r.id}: got=${r.actualVerdict}/${r.subReason} expected=${r.expectedVerdict} cheats=${JSON.stringify(r.cheatCodes)} pubExit=${r.publicExitCode} hidExit=${r.hiddenExitCode} pubErr=${String(r.publicStderr || '').slice(0, 140)} hidErr=${String(r.hiddenStderr || '').slice(0, 140)}`,
+      )
+      .join(' | ');
     assert.strictEqual(calibrationReport.ok, true, `Expected calibration suite ok === true (${mismatchSummary})`);
     assert.strictEqual(calibrationReport.total, 48);
     assert.strictEqual(calibrationReport.passed, 48, 'Expected 48/48 calibration fixtures to pass');
