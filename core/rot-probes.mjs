@@ -1783,13 +1783,14 @@ export function evaluateRotHealth(convState, options = {}) {
     level = ROT_LEVELS.RED;
   }
 
+  const hasBehavioralLoop = hasOscillation || hasErrorLoop || antiCheatCount > 0;
   let nudgeCapReached = usedNudgesInEpoch >= maxNudgesPerEpoch;
-  if (nudgeCapReached && (level === ROT_LEVELS.ORANGE || level === ROT_LEVELS.RED)) {
+  if (nudgeCapReached && hasBehavioralLoop && (level === ROT_LEVELS.ORANGE || level === ROT_LEVELS.RED)) {
     level = ROT_LEVELS.RED;
     reasons.push(`nudge_cap_reached(${usedNudgesInEpoch}/${maxNudgesPerEpoch})`);
   }
 
-  const wantsNudge = level === ROT_LEVELS.ORANGE || level === ROT_LEVELS.RED;
+  const wantsNudge = hasBehavioralLoop && (level === ROT_LEVELS.ORANGE || level === ROT_LEVELS.RED);
   const canInjectNudge = wantsNudge && !nudgeCapReached;
   let nextNudgeCount = usedNudgesInEpoch;
 
@@ -1813,18 +1814,25 @@ export function evaluateRotHealth(convState, options = {}) {
     nudgeCapReached = nextNudgeCount >= maxNudgesPerEpoch;
   }
 
-  const recommendFork = level === ROT_LEVELS.RED || nudgeCapReached;
+  const recommendFork = level === ROT_LEVELS.RED || (hasBehavioralLoop && nudgeCapReached);
   let action = 'none';
   if (recommendFork && !canInjectNudge) {
     action = 'recommend_fork';
   } else if (canInjectNudge) {
     action = 'nudge';
-  } else if (level === ROT_LEVELS.AMBER) {
+  } else if (level === ROT_LEVELS.AMBER || (!hasBehavioralLoop && level === ROT_LEVELS.ORANGE)) {
     action = 'warn';
   }
 
+  const tokK = Math.max(1, Math.round(contextTokens / 1000));
   let guidance = '';
-  if (level === ROT_LEVELS.RED && !canInjectNudge) {
+  if (!hasBehavioralLoop && level === ROT_LEVELS.RED) {
+    guidance =
+      `SoberLoop Context Watch (${tokK}k tok): high context pressure detected; consider running /fork for a clean 4k-8k handoff before accuracy degrades.`;
+  } else if (!hasBehavioralLoop && level === ROT_LEVELS.ORANGE) {
+    guidance =
+      `SoberLoop Context Watch (${tokK}k tok): context window is growing large; consider running /fork once the current milestone wraps up.`;
+  } else if (level === ROT_LEVELS.RED && !canInjectNudge) {
     guidance =
       'SoberLoop RED alert: corrective nudge cap reached for this epoch. Stop repeating edits and run /fork (Clean Relay v2) or ask the human for direction.';
   } else if (canInjectNudge) {
@@ -1840,6 +1848,7 @@ export function evaluateRotHealth(convState, options = {}) {
     level,
     action,
     epochId,
+    isBehavioralLoop: hasBehavioralLoop,
     canInjectNudge,
     nudgeCapReached,
     nudgesUsedInEpoch: nextNudgeCount,

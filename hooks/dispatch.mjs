@@ -1040,8 +1040,34 @@ function handlePreInvocation(adapter, norm, config, dataDir) {
   if (invInjection?.text) {
     contextParts.push(invInjection.text);
   }
-  if (!isDuplicate && rotHealth.level === 'RED' && rotHealth.guidance) {
-    contextParts.push(rotHealth.guidance);
+  const hasBehavioralLoop = Boolean(
+    rotHealth.isBehavioralLoop ||
+      rotHealth.signals?.hasOscillation ||
+      rotHealth.signals?.hasErrorLoop ||
+      rotHealth.signals?.antiCheatCount > 0,
+  );
+  // Only inject an LLM corrective nudge on genuine new turns when a REAL behavioral loop is active
+  // (never spam systemMessage on mid-turn tool steps or pure high-context-token chats).
+  if (isGenuineNewHumanTurn && hasBehavioralLoop && rotHealth.level === 'RED' && rotHealth.canInjectNudge) {
+    const recordedRot = evaluateRotHealth(
+      {
+        conversationId: convId,
+        epochId,
+        contextTokens: latestContextTokens || rtConv?.contextWatermark || 0,
+        compactionEpoch,
+        errorHistory: rtConv?.errorHistory || [],
+      },
+      {
+        dataDir,
+        epochId,
+        recordNudge: true,
+        contextWatermarkWarn: config.contextWatermarkWarn,
+        maxNudgesPerEpoch: config.maxNudgeTier || 2,
+      },
+    );
+    if (recordedRot.guidance) {
+      contextParts.push(recordedRot.guidance);
+    }
   }
 
   // Antigravity 0-token user_markdown notifications (only main session, never spamming)
@@ -1055,13 +1081,19 @@ function handlePreInvocation(adapter, norm, config, dataDir) {
         `> **SoberLoop Compaction Watch**: silent context drop detected (${tailResult?.compactionDrop?.previousTokens || '?'} -> ${tailResult?.compactionDrop?.currentTokens || '?'} tok); invariants re-anchored.`,
       );
     }
-    const alreadyAlertedEpoch = activeConvDispatch?.lastRotAlertEpoch === epochId;
-    if (!alreadyAlertedEpoch && (rotHealth.level === 'ORANGE' || rotHealth.level === 'RED')) {
+    const rotAlertKey = hasBehavioralLoop ? epochId : `ctx-${compactionEpoch}-${rotHealth.level}`;
+    const alreadyAlerted = activeConvDispatch?.lastRotAlertEpoch === rotAlertKey;
+    if (
+      isGenuineNewHumanTurn &&
+      !alreadyAlerted &&
+      (rotHealth.level === 'ORANGE' || rotHealth.level === 'RED') &&
+      rotHealth.guidance
+    ) {
       mdParts.push(`> **SoberLoop Health (${rotHealth.level})**: ${rotHealth.guidance}`);
       if (convId) {
         updateDispatchState(dataDir, (state, stamp, makeEmpty) => {
           const entry = state.conversations[convId] || makeEmpty();
-          entry.lastRotAlertEpoch = epochId;
+          entry.lastRotAlertEpoch = rotAlertKey;
           entry.updatedAt = stamp;
           state.conversations[convId] = entry;
         });

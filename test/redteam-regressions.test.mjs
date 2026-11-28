@@ -1000,6 +1000,63 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
     assert.equal(monoDirtyInCwd.decision, 'block');
     assert.equal(monoDirtyInCwd.reasonCode, 'unverified_code_changes');
 
+    // (c) Real Antigravity PreInvocation uses `lastUserInput` + `initialNumSteps` for turn dedupe,
+    //     parses `/pin` from `lastUserInput`, and NEVER spams LLM systemMessage on pure high-context tokens.
+    const agLiveData = makeTempDir('soberloop-ag-preinv-live-');
+    const agLiveWs = makeTempDir('soberloop-ag-preinv-ws-');
+    const agLiveTx = path.join(agLiveData, 'live-transcript.jsonl');
+    fs.writeFileSync(
+      agLiveTx,
+      `${JSON.stringify({ type: 'USER_INPUT', text: 'hello' })}\n${JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 240000, cache_read_tokens: 15000 })}\n`,
+      'utf8',
+    );
+    const agPre1 = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
+      env: { SOBERLOOP_DATA_DIR: agLiveData },
+      stdin: JSON.stringify({
+        conversationId: 'ag-live-nudge',
+        workspacePath: agLiveWs,
+        transcriptPath: agLiveTx,
+        lastUserInput: '/pin Never touch public v1 schema',
+        initialNumSteps: 100,
+      }),
+    });
+    assert.equal(agPre1.status, 0);
+    const agPre1Json = JSON.parse(agPre1.stdout);
+    const agPre1Steps = Array.isArray(agPre1Json.injectSteps) ? agPre1Json.injectSteps : [];
+    const agPre1LlmText = agPre1Steps.map((s) => s?.systemMessage?.systemMessage || '').join('\n');
+    const agPre1UserMd = agPre1Steps.map((s) => s?.systemMessage?.metadata?.user_markdown || '').join('\n');
+    assert.equal(agPre1LlmText.includes('Stop repeating the same hypothesis'), false);
+    assert.ok(agPre1LlmText.includes('Never touch public v1 schema'));
+    assert.ok(agPre1UserMd.includes('Context Watch'));
+
+    // Mid-turn step with SAME initialNumSteps=100 MUST dedupe silently (zero duplicate nudge or /pin)
+    const agPre2 = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
+      env: { SOBERLOOP_DATA_DIR: agLiveData },
+      stdin: JSON.stringify({
+        conversationId: 'ag-live-nudge',
+        workspacePath: agLiveWs,
+        transcriptPath: agLiveTx,
+        lastUserInput: '/pin Never touch public v1 schema',
+        initialNumSteps: 100,
+      }),
+    });
+    assert.equal(agPre2.status, 0);
+    assert.deepEqual(JSON.parse(agPre2.stdout), {});
+
+    // Next genuine human turn (initialNumSteps=108) at same RED context tier MUST NOT spam LLM or user_markdown
+    const agPre3 = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
+      env: { SOBERLOOP_DATA_DIR: agLiveData },
+      stdin: JSON.stringify({
+        conversationId: 'ag-live-nudge',
+        workspacePath: agLiveWs,
+        transcriptPath: agLiveTx,
+        lastUserInput: 'Explain the router module',
+        initialNumSteps: 108,
+      }),
+    });
+    assert.equal(agPre3.status, 0);
+    assert.deepEqual(JSON.parse(agPre3.stdout), {});
+
     // 8. repro.sh newline injection sanitized + oversized JSONL cursor advances
     const repro = buildReproScript(
       { id: 'r1', label: 'Model\nrm -rf / #', arm: 'clean' },

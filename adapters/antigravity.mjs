@@ -2052,6 +2052,8 @@ export const antigravityAdapter = {
     );
 
     const userPrompt =
+      (typeof raw.lastUserInput === 'string' && raw.lastUserInput) ||
+      (typeof raw.last_user_input === 'string' && raw.last_user_input) ||
       (typeof raw.userPrompt === 'string' && raw.userPrompt) ||
       (typeof raw.user_prompt === 'string' && raw.user_prompt) ||
       (typeof raw.prompt === 'string' && raw.prompt) ||
@@ -2087,12 +2089,20 @@ export const antigravityAdapter = {
           ? Boolean(raw.fully_idle)
           : true;
 
+    const agInitialStepsKey =
+      Number.isInteger(raw.initialNumSteps) && raw.initialNumSteps >= 0
+        ? `ag-turn-${raw.initialNumSteps}`
+        : Number.isInteger(raw.initial_num_steps) && raw.initial_num_steps >= 0
+          ? `ag-turn-${raw.initial_num_steps}`
+          : '';
+
     const invocationKey =
       safeStr(raw.invocationKey) ||
       safeStr(raw.invocationId) ||
       safeStr(raw.invocation_id) ||
       safeStr(raw.turnId) ||
       safeStr(raw.turn_id) ||
+      agInitialStepsKey ||
       safeStr(raw.toolCallId) ||
       safeStr(raw.tool_call_id) ||
       safeStr(raw.toolUseId) ||
