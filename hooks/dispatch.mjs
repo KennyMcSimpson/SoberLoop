@@ -818,11 +818,32 @@ function handlePreInvocation(adapter, norm, config, dataDir) {
     }
   }
 
-  // 3-level human input deduplication (especially for Antigravity PreInvocation)
+  // Multi-level human input deduplication (especially for Antigravity PreInvocation,
+  // which fires on every model step and Stop-hook continuation with the SAME lastUserInput
+  // and an increasing initialNumSteps while appending 0 new USER_INPUT entries to transcript.jsonl).
   let isDuplicate = false;
   if (prevConv) {
     if (norm.invocationKey && prevConv.lastInvocationKeys.includes(norm.invocationKey)) {
       // Level 1: exact invocationKey match
+      isDuplicate = true;
+    } else if (
+      adapter.id === 'antigravity' &&
+      tailResult?.ok &&
+      Number(tailResult.newUserInputCount || 0) === 0 &&
+      promptHash &&
+      promptHash === prevConv.lastPromptHash
+    ) {
+      // Level 2 (Antigravity transcript truth): 0 new USER_INPUT lines + same lastUserInput
+      // => mid-turn step or Stop-hook continuation, NEVER a new human turn
+      isDuplicate = true;
+    } else if (
+      adapter.id === 'antigravity' &&
+      !tailResult?.ok &&
+      !norm.invocationKey &&
+      promptHash &&
+      promptHash === prevConv.lastPromptHash
+    ) {
+      // Level 3 (Antigravity without transcript): same lastUserInput without new turn key
       isDuplicate = true;
     } else if (
       !norm.invocationKey &&
@@ -830,7 +851,7 @@ function handlePreInvocation(adapter, norm, config, dataDir) {
       promptHash === prevConv.lastPromptHash &&
       nowMs - (prevConv.lastPromptAtMs || 0) < PROMPT_BURST_DEDUPE_MS
     ) {
-      // Level 2: rapid identical prompt burst without invocationKey
+      // Level 4: rapid identical prompt burst without invocationKey
       isDuplicate = true;
     } else if (
       adapter.id === 'antigravity' &&
@@ -839,7 +860,7 @@ function handlePreInvocation(adapter, norm, config, dataDir) {
       promptHash &&
       promptHash === prevConv.lastPromptHash
     ) {
-      // Level 3: zero new transcript bytes with unchanged prompt hash
+      // Level 5: zero new transcript bytes with unchanged prompt hash
       isDuplicate = true;
     }
   }

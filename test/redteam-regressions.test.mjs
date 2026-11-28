@@ -1029,7 +1029,13 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
     assert.ok(agPre1LlmText.includes('Never touch public v1 schema'));
     assert.ok(agPre1UserMd.includes('Context Watch'));
 
-    // Mid-turn step with SAME initialNumSteps=100 MUST dedupe silently (zero duplicate nudge or /pin)
+    // Mid-turn step / Stop continuation: initialNumSteps increases (100 -> 104) and tool bytes append,
+    // but 0 new USER_INPUT lines appear and lastUserInput is unchanged => MUST dedupe silently & preserve stopBlocksInEpoch
+    fs.appendFileSync(
+      agLiveTx,
+      `${JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 242000, cache_read_tokens: 15000 })}\n`,
+      'utf8',
+    );
     const agPre2 = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
       env: { SOBERLOOP_DATA_DIR: agLiveData },
       stdin: JSON.stringify({
@@ -1037,13 +1043,19 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
         workspacePath: agLiveWs,
         transcriptPath: agLiveTx,
         lastUserInput: '/pin Never touch public v1 schema',
-        initialNumSteps: 100,
+        initialNumSteps: 104,
       }),
     });
     assert.equal(agPre2.status, 0);
     assert.deepEqual(JSON.parse(agPre2.stdout), {});
 
-    // Next genuine human turn (initialNumSteps=108) at same RED context tier MUST NOT spam LLM or user_markdown
+    // Next genuine human turn (new USER_INPUT appended to transcript.jsonl) at same RED context tier
+    // advances epoch cleanly without spamming LLM or repeating Context Watch user_markdown
+    fs.appendFileSync(
+      agLiveTx,
+      `${JSON.stringify({ type: 'USER_INPUT', text: 'Explain the router module' })}\n`,
+      'utf8',
+    );
     const agPre3 = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
       env: { SOBERLOOP_DATA_DIR: agLiveData },
       stdin: JSON.stringify({

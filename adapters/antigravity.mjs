@@ -897,6 +897,7 @@ export function readTranscriptIncremental(transcriptPath, lastByteOffset = 0, op
       reset,
       steps: [],
       newStepCount: 0,
+      newUserInputCount: 0,
       skippedOversizedLines: 0,
       hasAnyUserInput: priorSubagentInfo.hasAnyUserInput,
       isSubagent: priorSubagentInfo.hasAnyUserInput ? false : priorSubagentInfo.isSubagent,
@@ -996,7 +997,12 @@ export function readTranscriptIncremental(transcriptPath, lastByteOffset = 0, op
   let silentCompactionDetected = false;
   let compactionDrop = null;
 
+  let newUserInputCount = 0;
   for (const step of steps) {
+    if (step && step.type === 'USER_INPUT') {
+      newUserInputCount += 1;
+      continue;
+    }
     if (!step || step.type !== 'PLANNER_RESPONSE') continue;
     const statusUpper = typeof step.status === 'string' ? step.status.toUpperCase() : '';
     if (IN_PROGRESS_STATUSES.has(statusUpper)) continue;
@@ -1044,6 +1050,7 @@ export function readTranscriptIncremental(transcriptPath, lastByteOffset = 0, op
     reset,
     steps,
     newStepCount: steps.length,
+    newUserInputCount,
     skippedOversizedLines,
     hasAnyUserInput: subagentInfo.hasAnyUserInput,
     isSubagent: subagentInfo.isSubagent,
@@ -2089,20 +2096,12 @@ export const antigravityAdapter = {
           ? Boolean(raw.fully_idle)
           : true;
 
-    const agInitialStepsKey =
-      Number.isInteger(raw.initialNumSteps) && raw.initialNumSteps >= 0
-        ? `ag-turn-${raw.initialNumSteps}`
-        : Number.isInteger(raw.initial_num_steps) && raw.initial_num_steps >= 0
-          ? `ag-turn-${raw.initial_num_steps}`
-          : '';
-
     const invocationKey =
       safeStr(raw.invocationKey) ||
       safeStr(raw.invocationId) ||
       safeStr(raw.invocation_id) ||
       safeStr(raw.turnId) ||
       safeStr(raw.turn_id) ||
-      agInitialStepsKey ||
       safeStr(raw.toolCallId) ||
       safeStr(raw.tool_call_id) ||
       safeStr(raw.toolUseId) ||
