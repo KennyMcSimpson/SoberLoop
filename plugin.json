@@ -1,7 +1,7 @@
 {
   "name": "soberloop",
   "displayName": "SoberLoop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-LLM runtime hygiene for AI coding agents: lossless command folding, anti-fake-green Stop verification gate, human-pinned invariants, oscillation probes, and constant-budget /fork relay.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

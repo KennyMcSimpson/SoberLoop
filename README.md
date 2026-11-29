@@ -7,10 +7,10 @@
 **Keep AI coding agents sober: fold noisy outputs, block fake greens, preserve human invariants, and relay clean 4k-8k context — verified by a zero-LLM 48-fixture benchmark.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/KennyMcSimpson/SoberLoop/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/KennyMcSimpson/SoberLoop/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.1.0-0ea5e9?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.1.1-0ea5e9?style=flat-square)](CHANGELOG.md)
 [![Node](https://img.shields.io/badge/node-%3E%3D22.15-16a34a?style=flat-square)](package.json)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-10b981?style=flat-square)](package.json)
-[![Tests](https://img.shields.io/badge/tests-53%2F53%20passing-10b981?style=flat-square)](test)
+[![Tests](https://img.shields.io/badge/tests-57%2F57%20passing-10b981?style=flat-square)](test)
 [![Calibration](https://img.shields.io/badge/GreenwashBench-48%2F48%20(0%25%20FPR%20%7C%20100%25%20TPR)-22c55e?style=flat-square)](benchmarks/greenwash/README.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](LICENSE)
 
@@ -67,7 +67,7 @@ node bin/soberloop.mjs doctor
 <summary><strong>Actual Verbatim Output of <code>node bin/soberloop.mjs demo</code> (Zero API Keys, ~1.2s)</strong></summary>
 
 ```text
-SoberLoop v0.1.0 — Live Zero-LLM Runtime Hygiene Demo (1255ms, 0 API keys)
+SoberLoop v0.1.1 — Live Zero-LLM Runtime Hygiene Demo (1255ms, 0 API keys)
 ====================================================================================
 
 [1/3] Lossless Command Output Folding (4.6ms)
@@ -216,7 +216,7 @@ See [`benchmarks/greenwash/README.md`](benchmarks/greenwash/README.md) for the f
 | `soberloop doctor [--json]` | `/soberloop doctor` | 100% read-only runtime, `<80 KB` storage, 64-slot ring, and 5-host check |
 | `soberloop status [--cwd <dir>] [--json]` | `/soberloop status` | Active toggles, `/pin` count, Git verification state, and totals |
 | `soberloop stats [--svg <path>] [--theme dark\|light]` | `/soberloop stats` / `/gate stats` | Cumulative token savings, fake greens blocked, relays, and SVG card export |
-| `soberloop gate <status\|on\|off\|check>` | `/gate` | Toggle folding/Stop gate or run `<15ms` anti-cheat check (exits `2` on cheat) |
+| `soberloop gate <status\|on\|off\|mode\|check>` | `/gate` | Toggle folding/Stop gate, set Stop mode (`auto\|strict\|anti-cheat-only`), or run `<15ms` anti-cheat check (exits `2` on cheat) |
 | `soberloop logs [--limit N] [--fail-only]` | `/gate logs` | Inspect 16 fail-protected + 48 normal lossless archive slots with line ranges |
 | `soberloop pin <list\|add\|supersede\|remove>` | `/pin` | Manage workspace human-owned invariants ledger with audit trail |
 | `soberloop fork [--plan\|--go] [--budget N] [--up-to N] [--target <dir>]` | `/fork` | Compile 4k-8k Clean Relay v2 handoff, publish Pending Slot, or launch Antigravity session |

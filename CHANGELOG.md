@@ -2,6 +2,23 @@
 
 All notable changes to **SoberLoop** are documented in this file.
 
+## [0.1.1] - 2026-11-29
+
+### Added
+- **Antigravity >10s Background Verification Reconciliation**:
+  - Tracked Antigravity backgrounded verification runs (`Tool is running as a background task with task id: ...`) with launch-time workspace fingerprint, write sequence, `PreToolUse` transcript byte-offset snapshot, and bounded 64-entry `reconciledBackgroundTaskIds` replay ring.
+  - Reconciled host-generated `[Message]` `SYSTEM_MESSAGE` completions in `handleStop` via strict line-by-line host header walking (with non-symlink `.system_generated/tasks/<slug>.log` fallback for truncated exit-0 previews) and pre/post-execution TOCTOU checks across both `hooks/dispatch.mjs` and `bin/fold-run.mjs`.
+- **Host-Aware Non-Swallowing Stop Gate Mode (`stopGateMode`)**:
+  - Added `stopGateMode` (`auto` | `strict` | `anti-cheat-only`, default `auto`) and `soberloop gate mode [mode]` CLI control.
+  - Under `auto`, Antigravity resolves to `anti-cheat-only` (hard-blocking only explicit anti-cheat/config-tamper violations while emitting one-time 0-token `user_markdown` reminders for ordinary unverified edits without withholding long replies), while Claude Code, Codex CLI, Gemini CLI, and Cursor keep `strict`.
+  - Namespaced `:warn`, strict, and `:ac:<digest>` nudge fingerprints separately so mode upgrades or post-warn tampering always trigger hard blocks.
+
+### Fixed
+- **Read-Only & Pre-Existing Dirty Repository False Stop Blocks**:
+  - Captured per-conversation per-repo pre-existing dirty/untracked file SHA-256 + staged-index OID snapshots (`baselineDirtyByRepo` in protected cold shards) so read-only conversations never blame agents for pre-existing local changes.
+  - Refreshed `baselineHeadByRepo` strictly on clean remote-tracked `git pull`/`checkout`/`switch` syncs (while blocking local-branch, `git update-ref`, fake-remote, `rebase -x`, and parallel `PreToolUse` cheat laundering).
+  - Removed per-turn clearing of `lastNudgedFingerprint` (eliminating multi-turn harassment on unchanged files), enforced `terminationReason === 'NO_TOOL_CALL'`, tightened `isWriteToolInvocation` against read-only tools, excluded non-code data artifacts (`.json`/`.yaml` outside locked build/linter configs), and allowed safe same-project `Set-Location`/`cd` + PowerShell `$env:` literals before verification commands.
+
 ## [0.1.0] - 2026-11-28
 
 ### Added
