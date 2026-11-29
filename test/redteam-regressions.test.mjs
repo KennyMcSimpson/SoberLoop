@@ -2572,13 +2572,31 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
     assert.equal(parsedTasks['conv-p/task-6'], undefined);
 
     // 2. [P0-2] End-to-end `bin/fold-run.mjs` mid-flight edit TOCTOU MUST withhold verified stamp
+    const foldToctouData = makeTempDir('soberloop-fold-toctou-data-');
+    const foldToctouSigDir = makeTempDir('soberloop-fold-toctou-sig-');
+    const readyFlag = path.join(foldToctouSigDir, 'ready.flag');
+    const mutatedFlag = path.join(foldToctouSigDir, 'mutated.flag');
     const foldToctouRepo = initGitRepo({
       'package.json': '{"name":"fold-toctou","scripts":{"test":"node --test"}}',
       'src/val.mjs': 'export const V = 1;\n',
-      'test/val.test.mjs':
-        'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { V } from "../src/val.mjs";\ntest("slow", async () => { const snap = V; await new Promise((r) => setTimeout(r, 900)); assert.equal(snap, 2); });\n',
+      'test/val.test.mjs': [
+        'import test from "node:test";',
+        'import assert from "node:assert/strict";',
+        'import fs from "node:fs";',
+        'import { V } from "../src/val.mjs";',
+        `const readyPath = ${JSON.stringify(readyFlag)};`,
+        `const mutatedPath = ${JSON.stringify(mutatedFlag)};`,
+        'test("slow", async () => {',
+        '  const snap = V;',
+        '  fs.writeFileSync(readyPath, "1", "utf8");',
+        '  const deadline = Date.now() + 8000;',
+        '  while (!fs.existsSync(mutatedPath) && Date.now() < deadline) {',
+        '    await new Promise((r) => setTimeout(r, 20));',
+        '  }',
+        '  assert.equal(snap, 2);',
+        '});',
+      ].join('\n') + '\n',
     });
-    const foldToctouData = makeTempDir('soberloop-fold-toctou-data-');
     assert.equal(runNode(CLI_BIN, ['gate', 'mode', 'strict', '--data-dir', foldToctouData, '--json']).status, 0);
     fs.writeFileSync(path.join(foldToctouRepo, 'src', 'val.mjs'), 'export const V = 2;\n', 'utf8');
     assert.equal(
@@ -2596,6 +2614,8 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
     );
     const { spawn } = await import('node:child_process');
     const foldRunBin = path.join(REPO_ROOT, 'bin', 'fold-run.mjs');
+    const spawnEnv = { ...process.env };
+    delete spawnEnv.NODE_TEST_CONTEXT;
     const child = spawn(
       process.execPath,
       [
@@ -2613,10 +2633,34 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
         '--test',
         'test/val.test.mjs',
       ],
-      { cwd: foldToctouRepo, shell: false, windowsHide: true, stdio: 'pipe' },
+      { cwd: foldToctouRepo, env: spawnEnv, shell: false, windowsHide: true, stdio: 'ignore' },
     );
-    // Wait briefly so fold-run captures preSnapshot and starts node --test, then mutate file mid-flight!
-    await new Promise((r) => setTimeout(r, 300));
+    // Attach exit listener IMMEDIATELY before awaiting anything so fast runners can never miss `close`
+    const childExitPromise = new Promise((resolveExit) => {
+      let settled = false;
+      const done = (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(killTimer);
+        resolveExit(code);
+      };
+      const killTimer = setTimeout(() => {
+        try {
+          child.kill();
+        } catch {
+          // Ignore kill failure
+        }
+        done(-1);
+      }, 15000);
+      child.once('close', (code) => done(code));
+      child.once('error', () => done(-1));
+    });
+    // Wait deterministically until inner node --test starts (after fold-run captured preSnapshot)
+    const readyDeadline = Date.now() + 10000;
+    while (!fs.existsSync(readyFlag) && Date.now() < readyDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(fs.existsSync(readyFlag), true, 'Expected inner test to signal ready');
     fs.writeFileSync(path.join(foldToctouRepo, 'src', 'val.mjs'), 'export const V = 999;\n', 'utf8');
     assert.equal(
       runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'post-tool'], {
@@ -2631,9 +2675,8 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
       }).status,
       0,
     );
-    const childExit = await new Promise((resolveExit) => {
-      child.on('close', (code) => resolveExit(code));
-    });
+    fs.writeFileSync(mutatedFlag, '1', 'utf8');
+    const childExit = await childExitPromise;
     assert.equal(childExit, 0);
     assert.equal(loadRuntimeState(foldToctouData).totals.totalVerifiedPasses, 0);
     const stopFt = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
