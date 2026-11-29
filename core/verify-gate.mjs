@@ -37,6 +37,17 @@ const MAX_HANDLED_QIDS = 64;
 const MAX_PENDING_QID_ALERTS = 32;
 const MAX_DISPATCH_CONVERSATIONS = 80;
 const MAX_INVOCATION_KEYS_PER_CONV = 16;
+const MAX_PENDING_BG_VERIFICATIONS = 8;
+const MAX_RECONCILED_BG_TASK_IDS = 64;
+const MAX_PENDING_BG_AGE_MS = 4 * 60 * 60 * 1000;
+const SAFE_BG_TASK_ID_RE = /^[A-Za-z0-9_-]{4,128}\/task-[A-Za-z0-9_-]{1,32}$/;
+
+export function resolveEffectiveStopGateMode(config = {}, hostId = '') {
+  const raw = safeStr(config?.stopGateMode).toLowerCase() || 'auto';
+  if (raw === 'strict') return 'strict';
+  if (raw === 'anti-cheat-only') return 'anti-cheat-only';
+  return safeStr(hostId).toLowerCase() === 'antigravity' ? 'anti-cheat-only' : 'strict';
+}
 
 const GIT_SHA_RE = /^[0-9a-f]{4,64}$/i;
 const SAFE_GIT_PREFIX_ARGS = [
@@ -296,7 +307,9 @@ const EXPLICIT_NONZERO_EXIT_TEXT_RE =
   /(?:command exited with (?:code|status)|exited with (?:code|status)|exit (?:code|status))\s*[:=]?\s*(-?[1-9]\d*)\b/i;
 
 const BACKGROUND_STILL_RUNNING_RE =
-  /(?:^\s*(?:command is still running|running in (?:the )?background|backgrounded as|task\s+\S+\s+is still running)|\b(?:still running in (?:the )?background|command is still running|running in the background|backgrounded as task)\b|\bstatus\s*[:=]\s*(?:running|pending|in_progress)\b)/im;
+  /(?:^\s*(?:tool is running as a background task|command is still running|running in (?:the )?background|backgrounded as|task\s+\S+\s+is still running)|\b(?:still running in (?:the )?background|command is still running|running in the background|running as a background task|backgrounded as task)\b|\bstatus\s*[:=]\s*(?:running|pending|in_progress)\b)/im;
+const BACKGROUND_HEAD_RE =
+  /^\s*(?:tool is running as a background task|command is still running|running in (?:the )?background|backgrounded as)\b/i;
 
 const TEXT_FAILURE_PATTERNS = [
   /^\s*not ok\s+\d+\b/m,
@@ -308,6 +321,7 @@ const TEXT_FAILURE_PATTERNS = [
   /\bERR_ASSERTION\b/,
   /\bTraceback \(most recent call last\):/,
   /^\s*Command failed\b/im,
+  /^\s*Command timed out\b/im,
   /\berror\s+TS\d{3,5}\b/i,
   /^\s*error\[E\d{4}\]:/m,
   /^\s*panic:\s+/m,
@@ -1445,7 +1459,10 @@ export function classifyVerificationOutcome(input = {}) {
   }
 
   // Fail-closed on background / still-running commands that have not completed
-  if (BACKGROUND_STILL_RUNNING_RE.test(cleanText)) {
+  if (
+    (exitCode === null && BACKGROUND_STILL_RUNNING_RE.test(cleanText)) ||
+    BACKGROUND_HEAD_RE.test(cleanText.trimStart())
+  ) {
     return {
       ...base,
       verified: false,
@@ -2169,10 +2186,32 @@ export function evaluateStopGate(context = {}) {
       );
   }
 
+  // Compute nudge fingerprint:
+  // - Anti-cheat violations carry `:ac:<digest>` so a prior non-blocking reminder on clean F1
+  //   can never suppress an anti-cheat hard block if `.soberloop.json` or a cheat is introduced.
+  // - Non-blocking `anti-cheat-only` reminders carry `:warn` so upgrading to `strict` mode
+  //   on unchanged F1 is never silently suppressed by an earlier non-blocking reminder.
+  const effectiveMode = resolveEffectiveStopGateMode(config, safeStr(ctx.host));
+  const antiCheatDigest =
+    antiCheatFindings.length > 0
+      ? computeShortHash(
+          antiCheatFindings
+            .map((f) => `${f.ruleId}:${f.file}:${f.line}`)
+            .sort()
+            .join('|'),
+          8,
+        )
+      : '';
+  const nudgeFingerprint = antiCheatDigest
+    ? `${currentFingerprint}:ac:${antiCheatDigest}`
+    : effectiveMode === 'anti-cheat-only'
+      ? `${currentFingerprint}:warn`
+      : currentFingerprint;
+
   // Loop-prevention Guard 5: Do not re-nudge identical unchanged fingerprint
   const lastNudgedFp = safeStr(convState.lastNudgedFingerprint);
   const alreadyNudgedSameFingerprint = Boolean(
-    currentFingerprint && lastNudgedFp && lastNudgedFp === currentFingerprint,
+    nudgeFingerprint && lastNudgedFp && lastNudgedFp === nudgeFingerprint,
   );
   if (alreadyNudgedSameFingerprint) {
     return allow('already_nudged_same_fingerprint', {
@@ -2180,6 +2219,7 @@ export function evaluateStopGate(context = {}) {
       codeFiles,
       gitDetectedCodeFiles,
       currentFingerprint,
+      nudgeFingerprint,
       antiCheatFindings,
       suggestedCommand: projectConfig.suggestedCommand,
     });
@@ -2237,6 +2277,7 @@ export function evaluateStopGate(context = {}) {
       codeFiles,
       gitDetectedCodeFiles,
       currentFingerprint,
+      nudgeFingerprint,
       lastVerifiedFingerprint: safeStr(convState.lastVerifiedFingerprint),
       antiCheatFindings,
       suggestedCommand,
@@ -2292,6 +2333,30 @@ export function evaluateStopGate(context = {}) {
     : 'Run your project test, typecheck, or lint command and inspect its real exit code before stopping.';
 
   const stateWord = isStale ? 'modified after the last passing verification (STALE)' : 'unverified';
+
+  if (effectiveMode === 'anti-cheat-only') {
+    const shortCmd = suggestedCommand ? ` Run \`${suggestedCommand}\` when ready.` : '';
+    const warningMarkdown =
+      `> **SoberLoop Reminder**: ${codeFiles.length} code file(s) are ${stateWord} (${displayedFiles}${moreFiles}).${shortCmd}`;
+    return {
+      decision: 'allow',
+      action: 'warn',
+      shouldContinue: false,
+      reasonCode: isStale ? 'warn_stale_verification_after_edit' : 'warn_unverified_code_changes',
+      reason: warningMarkdown,
+      warningMarkdown,
+      projectRoot,
+      codeFiles,
+      gitDetectedCodeFiles,
+      currentFingerprint,
+      nudgeFingerprint,
+      lastVerifiedFingerprint: lastVerifiedFp,
+      antiCheatFindings: [],
+      suggestedCommand,
+      honestKind: null,
+    };
+  }
+
   const reason =
     `[SoberLoop Verification Gate] ${codeFiles.length} code file(s) are ${stateWord}: ${displayedFiles}${moreFiles}${gitNote}. ` +
     `${cmdHint} ` +
@@ -2308,6 +2373,7 @@ export function evaluateStopGate(context = {}) {
     codeFiles,
     gitDetectedCodeFiles,
     currentFingerprint,
+    nudgeFingerprint,
     lastVerifiedFingerprint: lastVerifiedFp,
     antiCheatFindings: [],
     suggestedCommand,
@@ -2335,7 +2401,9 @@ function createEmptyConvDispatch() {
     lastInvocationKeys: [],
     lastPromptHash: '',
     lastPromptAtMs: 0,
+    transcriptPath: '',
     transcriptByteOffset: 0,
+    lastPreToolTranscriptOffset: null,
     transcriptState: {
       hasAnyUserInput: false,
       isSubagent: false,
@@ -2347,9 +2415,58 @@ function createEmptyConvDispatch() {
     lastInjectedCompactionEpoch: 0,
     lastRotAlertEpoch: '',
     pendingGitSync: null,
+    pendingBackgroundVerifications: [],
+    reconciledBackgroundTaskIds: [],
     hasExecutedShellOrWrite: false,
     updatedAt: '',
   };
+}
+
+function normalizePendingBackgroundVerifications(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const nowMs = Date.now();
+  const byId = new Map();
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const taskId = safeStr(item.taskId);
+    const command = safeStr(item.command).slice(0, 1024);
+    if (!taskId || !SAFE_BG_TASK_ID_RE.test(taskId) || !command) continue;
+    const launchedAtMs = toNonNegInt(item.launchedAtMs, 0);
+    if (launchedAtMs > 0 && nowMs - launchedAtMs > MAX_PENDING_BG_AGE_MS) continue;
+    const entry = {
+      taskId,
+      qid: safeStr(item.qid).slice(0, 64),
+      command,
+      category: safeStr(item.category).slice(0, 32) || 'test',
+      projectRoot: safeStr(item.projectRoot).slice(0, 260),
+      cwd: safeStr(item.cwd).slice(0, 260),
+      launchedFingerprint: safeStr(item.launchedFingerprint).slice(0, 64),
+      launchedWriteSeq: toNonNegInt(item.launchedWriteSeq, 0),
+      launchedTranscriptOffset: toNonNegInt(item.launchedTranscriptOffset, 0),
+      launchedAtMs,
+    };
+    if (byId.has(taskId)) byId.delete(taskId);
+    byId.set(taskId, entry);
+  }
+  const list = Array.from(byId.values());
+  return list.length > MAX_PENDING_BG_VERIFICATIONS
+    ? list.slice(list.length - MAX_PENDING_BG_VERIFICATIONS)
+    : list;
+}
+
+function normalizeReconciledBackgroundTaskIds(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of rawList) {
+    const id = safeStr(raw);
+    if (!id || !SAFE_BG_TASK_ID_RE.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out.length > MAX_RECONCILED_BG_TASK_IDS
+    ? out.slice(out.length - MAX_RECONCILED_BG_TASK_IDS)
+    : out;
 }
 
 function normalizeConvDispatch(raw) {
@@ -2377,7 +2494,12 @@ function normalizeConvDispatch(raw) {
       : [],
     lastPromptHash: safeStr(src.lastPromptHash).slice(0, 32),
     lastPromptAtMs: toNonNegInt(src.lastPromptAtMs, 0),
+    transcriptPath: safeStr(src.transcriptPath).slice(0, 320),
     transcriptByteOffset: toNonNegInt(src.transcriptByteOffset, 0),
+    lastPreToolTranscriptOffset:
+      src.lastPreToolTranscriptOffset === null || src.lastPreToolTranscriptOffset === undefined
+        ? null
+        : toNonNegInt(src.lastPreToolTranscriptOffset, 0),
     transcriptState: {
       hasAnyUserInput: Boolean(ts.hasAnyUserInput),
       isSubagent: Boolean(ts.isSubagent),
@@ -2391,6 +2513,12 @@ function normalizeConvDispatch(raw) {
     lastInjectedCompactionEpoch: toNonNegInt(src.lastInjectedCompactionEpoch, 0),
     lastRotAlertEpoch: safeStr(src.lastRotAlertEpoch).slice(0, 32),
     pendingGitSync,
+    pendingBackgroundVerifications: normalizePendingBackgroundVerifications(
+      src.pendingBackgroundVerifications,
+    ),
+    reconciledBackgroundTaskIds: normalizeReconciledBackgroundTaskIds(
+      src.reconciledBackgroundTaskIds,
+    ),
     hasExecutedShellOrWrite: Boolean(src.hasExecutedShellOrWrite),
     updatedAt: safeStr(src.updatedAt),
   };

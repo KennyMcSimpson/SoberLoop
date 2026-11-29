@@ -330,7 +330,7 @@ function printHelp() {
     '  status                                Show toggles, /pin count, verification state, and telemetry',
     '  stats [--svg <path>] [--theme dark|light]',
     '                                        Show cumulative savings and optionally export an SVG card',
-    '  gate <status|on|off|check>            Control folding/Stop gate or run <15ms anti-cheat diff check',
+    '  gate <status|on|off|mode|check>       Control folding/Stop gate mode or run <15ms anti-cheat diff check',
     '  logs [--limit N] [--fail-only]        Inspect 64-slot ring archive (16 fail-protected + 48 normal)',
     '  pin <list|add|supersede|remove>       Manage human-owned workspace invariants ledger',
     '  fork [--plan|--go] [options]          Compile constant-budget (4k-8k) Clean Relay v2 handoff',
@@ -1544,6 +1544,29 @@ async function cmdGate(positional, flags) {
     return 0;
   }
 
+  if (sub === 'mode') {
+    const requested = safeStr(positional[1]).toLowerCase();
+    const allowedModes = new Set(['auto', 'strict', 'anti-cheat-only']);
+    if (!requested) {
+      const cfg = loadConfig(dataDir);
+      const payload = { ok: true, action: 'mode', stopGateMode: cfg.stopGateMode || 'auto', config: cfg };
+      if (asJson) printJson(payload);
+      else process.stdout.write(`SoberLoop Stop gate mode: ${payload.stopGateMode}\n`);
+      return 0;
+    }
+    if (!allowedModes.has(requested)) {
+      const errMsg = `Invalid stopGateMode "${requested}". Use: auto, strict, anti-cheat-only`;
+      if (asJson) printJson({ ok: false, error: errMsg });
+      else process.stderr.write(`Error: ${errMsg}\n`);
+      return 2;
+    }
+    const next = saveConfig(dataDir, { stopGateMode: requested });
+    const payload = { ok: true, action: 'mode', stopGateMode: next.stopGateMode, config: next };
+    if (asJson) printJson(payload);
+    else process.stdout.write(`SoberLoop Stop gate mode is now: ${next.stopGateMode}\n`);
+    return 0;
+  }
+
   const { projectConfig, suggestedCommand, verificationCheck } = resolveProjectVerificationInfo(cwd);
 
   if (sub === 'status') {
@@ -1554,6 +1577,7 @@ async function cmdGate(positional, flags) {
       cwd,
       foldingEnabled: Boolean(cfg.foldEnabled),
       gateEnabled: Boolean(cfg.stopGateEnabled),
+      stopGateMode: cfg.stopGateMode || 'auto',
       antiCheatEnabled: Boolean(cfg.antiCheatEnabled),
       loopGuardEnabled: Boolean(cfg.loopGuardEnabled),
       feedbackEnabled: Boolean(cfg.feedbackEnabled),
@@ -1567,7 +1591,7 @@ async function cmdGate(positional, flags) {
     } else {
       process.stdout.write(`SoberLoop Gate Status (${cwd})\n`);
       process.stdout.write(
-        `  folding=${payload.foldingEnabled ? 'ON' : 'OFF'} | stopGate=${payload.gateEnabled ? 'ON' : 'OFF'} | antiCheat=${payload.antiCheatEnabled ? 'ON' : 'OFF'} | loopGuard=${payload.loopGuardEnabled ? 'ON' : 'OFF'}\n`,
+        `  folding=${payload.foldingEnabled ? 'ON' : 'OFF'} | stopGate=${payload.gateEnabled ? 'ON' : 'OFF'} (mode=${payload.stopGateMode}) | antiCheat=${payload.antiCheatEnabled ? 'ON' : 'OFF'} | loopGuard=${payload.loopGuardEnabled ? 'ON' : 'OFF'}\n`,
       );
       process.stdout.write(
         `  Detected Verification Command : ${suggestedCommand || '(none auto-detected)'}${verificationCheck?.category ? ` [${verificationCheck.category}]` : ''}\n`,
@@ -1620,7 +1644,7 @@ async function cmdGate(positional, flags) {
     return clean ? 0 : 2;
   }
 
-  const errMsg = `Unknown gate subcommand "${sub}". Use: status, on, off, check`;
+  const errMsg = `Unknown gate subcommand "${sub}". Use: status, on, off, mode, check`;
   if (asJson) printJson({ ok: false, error: errMsg });
   else process.stderr.write(`Error: ${errMsg}\n`);
   return 2;

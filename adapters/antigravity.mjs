@@ -33,6 +33,9 @@ const MAX_ANNOTATION_TITLE_LEN = 240;
 const MAX_INCREMENTAL_READ_BYTES = 8 * 1024 * 1024;
 const MAX_OVERSIZED_LINE_SCAN_BYTES = 8 * 1024 * 1024;
 const OVERSIZED_SCAN_CHUNK_BYTES = 64 * 1024;
+const MAX_BG_TASK_TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
+const MAX_BG_TASK_LOG_TAIL_BYTES = 256 * 1024;
+const SAFE_BG_TASK_SLUG_RE = /^task-[A-Za-z0-9_-]{1,32}$/;
 const SUBAGENT_INSPECT_MAX_BYTES = 512 * 1024;
 const COMPACTION_DROP_MIN_PREV_TOKENS = 25_000;
 const COMPACTION_DROP_MIN_RATIO = 0.35;
@@ -148,27 +151,55 @@ function extractResultText(value) {
   return parts.join('\n');
 }
 
+const ALLOWED_BG_HEADER_LINE_RE =
+  /^(?:The tool's output was truncated\b|Here is a preview\b|Output truncated\b|A pre-tool hook\b|Created At:\s|Completed At:\s)/i;
+const BG_TRUNCATED_HEADER_RE =
+  /(?:output\s+(?:was\s+)?truncated|<truncated\b|full\s+output\s+(?:saved|available)\s+(?:to|at|in))/i;
+
 function parseSystemMessageMeta(content) {
   let raw = typeof content === 'string' ? content.trim() : '';
+  const initialHead = raw.length > 2048 ? raw.slice(0, 2048) : raw;
+  const isSessionStartHook =
+    !raw.startsWith('[Message]') &&
+    (/injected by a SessionStart hook/i.test(initialHead) || /\bSessionStart hook\b/i.test(initialHead));
+
   const lower = raw.toLowerCase();
   const openTag = '<system_message>';
   const closeTag = '</system_message>';
-  const openIdx = lower.indexOf(openTag);
-  if (openIdx !== -1) {
-    const closeIdx = lower.indexOf(closeTag, openIdx + openTag.length);
-    if (closeIdx !== -1) {
-      raw = raw.slice(openIdx + openTag.length, closeIdx).trim();
+
+  // Only unwrap an OUTER `<system_message>...</system_message>` envelope when `raw` does not
+  // already start with `[Message]`, is not a SessionStart hook payload, and either starts
+  // directly with `<system_message>` or with Antigravity's exact outer wrapper preamble.
+  // Never let `<system_message>` tags printed inside stdout or SessionStart text hijack the envelope.
+  if (!isSessionStartHook && !raw.startsWith('[Message]') && lower.endsWith(closeTag)) {
+    const closeIdx = lower.lastIndexOf(closeTag);
+    if (lower.startsWith(openTag) && closeIdx > openTag.length) {
+      raw = raw.slice(openTag.length, closeIdx).trim();
+    } else if (/^The following is a <system_message>(?:\s|$)/i.test(raw)) {
+      const standaloneOpenRe = /(?:^|\r?\n)[ \t]*<system_message>[ \t]*(?:\r?\n|$)/gi;
+      const msgPos = raw.indexOf('[Message]');
+      let m;
+      while ((m = standaloneOpenRe.exec(raw)) !== null) {
+        const innerStart = m.index + m[0].length;
+        if (innerStart < closeIdx && (msgPos === -1 || m.index < msgPos)) {
+          raw = raw.slice(innerStart, closeIdx).trim();
+          break;
+        }
+      }
     }
   }
 
-  const headerSlice = raw.length > 2048 ? raw.slice(0, 2048) : raw;
-  const isSessionStartHook =
-    /injected by a SessionStart hook/i.test(headerSlice) || /\bSessionStart hook\b/i.test(headerSlice);
-  const senderMatch = headerSlice.match(/\bsender=([^\s\]\r\n]+)/);
-  const sender = senderMatch ? senderMatch[1].trim() : '';
+  const headSlice = raw.length > 2048 ? raw.slice(0, 2048) : raw;
+  const isSessionStartFinal =
+    isSessionStartHook ||
+    (!raw.startsWith('[Message]') &&
+      (/injected by a SessionStart hook/i.test(headSlice) || /\bSessionStart hook\b/i.test(headSlice)));
 
   let body = raw;
+  let sender = '';
   const msgIdx = raw.indexOf('[Message]');
+  const hasMessageEnvelope = !isSessionStartFinal && msgIdx === 0;
+
   if (msgIdx !== -1) {
     const nlIdx = raw.indexOf('\n', msgIdx);
     const crIdx = raw.indexOf('\r', msgIdx);
@@ -176,20 +207,32 @@ function parseSystemMessageMeta(content) {
     if (nlIdx !== -1 && nlIdx < headerEnd) headerEnd = nlIdx;
     if (crIdx !== -1 && crIdx < headerEnd) headerEnd = crIdx;
 
+    let contentIdx = -1;
     let searchFrom = msgIdx + '[Message]'.length;
     while (searchFrom < headerEnd) {
-      const contentIdx = raw.indexOf('content=', searchFrom);
-      if (contentIdx === -1 || contentIdx >= headerEnd) break;
-      const prevCode = contentIdx > 0 ? raw.charCodeAt(contentIdx - 1) : 32;
+      const idx = raw.indexOf('content=', searchFrom);
+      if (idx === -1 || idx >= headerEnd) break;
+      const prevCode = idx > 0 ? raw.charCodeAt(idx - 1) : 32;
       if (prevCode === 32 || prevCode === 9 || prevCode === 93) {
-        body = raw.slice(contentIdx + 'content='.length).trim();
+        contentIdx = idx;
+        body = raw.slice(idx + 'content='.length).trim();
         break;
       }
-      searchFrom = contentIdx + 1;
+      searchFrom = idx + 1;
     }
+
+    // Parse `sender=` STRICTLY from the `[Message]` envelope header BEFORE `content=` (and before newline)
+    const envelopeHeader = raw.slice(msgIdx, contentIdx !== -1 ? contentIdx : headerEnd);
+    const senderMatch = envelopeHeader.match(/\bsender=([^\s\]\r\n]+)/);
+    sender = senderMatch ? senderMatch[1].trim() : '';
+  } else {
+    const firstNl = raw.search(/\r?\n/);
+    const firstLine = firstNl === -1 ? headSlice : raw.slice(0, Math.min(firstNl, 2048));
+    const senderMatch = firstLine.match(/\bsender=([^\s\]\r\n]+)/);
+    sender = senderMatch ? senderMatch[1].trim() : '';
   }
 
-  return { raw, body, sender, isSessionStartHook };
+  return { raw, body, sender, isSessionStartHook: isSessionStartFinal, hasMessageEnvelope };
 }
 
 /**
@@ -1061,6 +1104,229 @@ export function readTranscriptIncremental(transcriptPath, lastByteOffset = 0, op
     silentCompactionDetected,
     compactionDrop,
   };
+}
+
+function readCompanionTaskLogTail(transcriptPath, taskSlug, maxBytes = MAX_BG_TASK_LOG_TAIL_BYTES) {
+  if (!transcriptPath || !SAFE_BG_TASK_SLUG_RE.test(taskSlug)) return '';
+  const logsDir = dirname(transcriptPath);
+  const sysDir = dirname(logsDir);
+  if (basename(logsDir).toLowerCase() !== 'logs' || basename(sysDir).toLowerCase() !== '.system_generated') {
+    return '';
+  }
+  if (!isNotSymlink(logsDir) || !isNotSymlink(sysDir)) return '';
+  const tasksDir = join(sysDir, 'tasks');
+  if (!isNotSymlink(tasksDir)) return '';
+  const tasksStat = safeStat(tasksDir);
+  if (!tasksStat || !tasksStat.isDirectory()) return '';
+  const realTasksDir = tryRealPath(tasksDir);
+  if (!realTasksDir) return '';
+
+  const logPath = join(realTasksDir, `${taskSlug}.log`);
+  if (!isPathInsideRoot(logPath, realTasksDir) || !isNotSymlink(logPath)) return '';
+  const realLogPath = tryRealPath(logPath);
+  if (!realLogPath || !isPathInsideRoot(realLogPath, realTasksDir)) return '';
+
+  const st = safeStat(realLogPath);
+  if (!st || !st.isFile() || st.size === 0) return '';
+
+  const readLen = Math.min(st.size, maxBytes);
+  const start = Math.max(0, st.size - readLen);
+  const buf = Buffer.allocUnsafe(readLen);
+  let fd;
+  try {
+    fd = openSync(realLogPath, 'r');
+    const bytesRead = readSync(fd, buf, 0, readLen, start);
+    if (bytesRead <= 0) return '';
+    return buf.subarray(0, bytesRead).toString('utf8');
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close failure
+      }
+    }
+  }
+}
+
+/**
+ * Tail-read Antigravity `transcript.jsonl` strictly for host-generated `SYSTEM_MESSAGE`
+ * background task completion notifications matching tracked `taskIds`.
+ * Never trusts `PLANNER_RESPONSE` or `USER_INPUT` entries, enforces optional per-taskId
+ * minimum byte offsets (`minOffsetByTaskId`) to prevent historical replay, walks only
+ * allowlisted host metadata lines to parse `exitCode` (never scanning command stdout),
+ * and optionally supplements truncated exit-0 previews from the verified non-symlink
+ * companion log inside `.system_generated/tasks/`.
+ *
+ * @param {string} transcriptPath
+ * @param {string[]} taskIds
+ * @param {{ maxTailBytes?: number, minOffsetByTaskId?: Record<string, number> }} [options]
+ * @returns {Record<string, { taskId: string, status: 'finished' | 'canceled', exitCode: number | null, outputText: string }>}
+ */
+export function readBackgroundTaskCompletions(transcriptPath, taskIds = [], options = {}) {
+  const results = Object.create(null);
+  if (typeof transcriptPath !== 'string' || !transcriptPath.trim()) return results;
+  if (!Array.isArray(taskIds) || taskIds.length === 0) return results;
+  if (isSymlink(transcriptPath) || !isNotSymlink(transcriptPath)) return results;
+
+  const wanted = new Set();
+  for (const id of taskIds) {
+    const clean = safeStr(id);
+    if (clean) wanted.add(clean);
+  }
+  if (wanted.size === 0) return results;
+
+  const minOffsetMap =
+    options?.minOffsetByTaskId && typeof options.minOffsetByTaskId === 'object'
+      ? options.minOffsetByTaskId
+      : null;
+
+  const st = safeStat(transcriptPath);
+  if (!st || !st.isFile() || st.size === 0) return results;
+
+  const maxTail =
+    Number.isFinite(Number(options?.maxTailBytes)) && Number(options.maxTailBytes) > 0
+      ? Math.floor(Number(options.maxTailBytes))
+      : MAX_BG_TASK_TRANSCRIPT_TAIL_BYTES;
+  const readLen = Math.min(st.size, maxTail);
+  const start = Math.max(0, st.size - readLen);
+  const buf = Buffer.allocUnsafe(readLen);
+  let bytesRead = 0;
+  let fd;
+  try {
+    fd = openSync(transcriptPath, 'r');
+    bytesRead = readSync(fd, buf, 0, readLen, start);
+  } catch {
+    return results;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close failure
+      }
+    }
+  }
+  if (bytesRead <= 0) return results;
+
+  const slice = buf.subarray(0, bytesRead);
+  let lineStart = 0;
+  if (start > 0) {
+    const firstNl = slice.indexOf(0x0a);
+    if (firstNl === -1) return results;
+    lineStart = firstNl + 1;
+  }
+
+  while (lineStart < bytesRead) {
+    const nl = slice.indexOf(0x0a, lineStart);
+    const lineEnd = nl === -1 ? bytesRead : nl;
+    const lineFileStart = start + lineStart;
+    const rawLine = slice.subarray(lineStart, lineEnd).toString('utf8').replace(/^\uFEFF/, '').trim();
+    lineStart = nl === -1 ? bytesRead : nl + 1;
+    if (!rawLine) continue;
+
+    let entry;
+    try {
+      entry = JSON.parse(rawLine);
+    } catch {
+      continue;
+    }
+    if (!entry || typeof entry !== 'object' || entry.type !== 'SYSTEM_MESSAGE') continue;
+    if (typeof entry.content !== 'string' || !entry.content) continue;
+
+    const meta = parseSystemMessageMeta(entry.content);
+    // Require genuine Antigravity `[Message]` host envelope (never SessionStart hook text) with matching tracked sender
+    if (meta.isSessionStartHook || !meta.hasMessageEnvelope || !meta.sender || !wanted.has(meta.sender)) continue;
+
+    // Enforce launch-time transcript byte offset so historical completions can never be replayed
+    const minOffset = minOffsetMap ? toNonNegInt(minOffsetMap[meta.sender]) : 0;
+    if (minOffset > 0 && lineFileStart < minOffset) continue;
+
+    const finishedPrefix = `Task id "${meta.sender}" finished with result:`;
+    const canceledPrefix = `Task id "${meta.sender}" was canceled with result:`;
+    const body = (meta.body || '').trimStart();
+
+    if (body.startsWith(canceledPrefix)) {
+      results[meta.sender] = {
+        taskId: meta.sender,
+        status: 'canceled',
+        exitCode: null,
+        outputText: '',
+      };
+      continue;
+    }
+
+    if (!body.startsWith(finishedPrefix)) continue;
+
+    const resultBody = body.slice(finishedPrefix.length).trim();
+    const bodyLines = resultBody.split(/\r?\n/);
+
+    // Walk strictly allowlisted Antigravity host metadata lines from line 0 until
+    // `Command exited with code <N>.` — stop fail-closed on any unrecognized line
+    // (such as `Command timed out.`) so command stdout can never spoof an exit code.
+    let exitCode = null;
+    let exitLineIdx = -1;
+    let headerTruncated = false;
+    const maxHeaderLines = Math.min(bodyLines.length, 16);
+    for (let li = 0; li < maxHeaderLines; li += 1) {
+      const trimmedLine = bodyLines[li].trim();
+      if (!trimmedLine) continue;
+      const exitMatch = /^Command exited with code (-?\d+)\.?\s*$/i.exec(trimmedLine);
+      if (exitMatch && exitMatch[1]) {
+        exitCode = extractIntegerExitCode(exitMatch[1]);
+        exitLineIdx = li;
+        break;
+      }
+      if (ALLOWED_BG_HEADER_LINE_RE.test(trimmedLine)) {
+        if (BG_TRUNCATED_HEADER_RE.test(trimmedLine)) {
+          headerTruncated = true;
+        }
+        continue;
+      }
+      // Unrecognized leading line (e.g. `Command timed out.` or raw error text) -> fail closed
+      break;
+    }
+
+    let outputText = '';
+    if (exitLineIdx !== -1) {
+      let nextIdx = exitLineIdx + 1;
+      while (nextIdx < bodyLines.length && !bodyLines[nextIdx].trim()) {
+        nextIdx += 1;
+      }
+      if (nextIdx < bodyLines.length && /^Command output:\s*$/i.test(bodyLines[nextIdx].trim())) {
+        outputText = bodyLines.slice(nextIdx + 1).join('\n').trim();
+      } else {
+        outputText = bodyLines.slice(exitLineIdx + 1).join('\n').trim();
+      }
+    } else {
+      outputText = resultBody;
+    }
+
+    // If Antigravity truncated the inline preview on an exit-0 completion, supplement from
+    // the verified non-symlink companion task log strictly inside `.system_generated/tasks/`.
+    const appearsTruncated =
+      headerTruncated ||
+      BG_TRUNCATED_HEADER_RE.test(outputText) ||
+      outputText.length < 40;
+    if (exitCode === 0 && appearsTruncated) {
+      const slug = meta.sender.split('/').pop() || '';
+      const logTail = readCompanionTaskLogTail(transcriptPath, slug);
+      if (logTail && logTail.trim()) {
+        outputText = `${outputText}\n${logTail}`.trim();
+      }
+    }
+
+    results[meta.sender] = {
+      taskId: meta.sender,
+      status: 'finished',
+      exitCode,
+      outputText,
+    };
+  }
+
+  return results;
 }
 
 // ============================================================================
@@ -2040,7 +2306,11 @@ export const antigravityAdapter = {
         ? extractIntegerExitCode(resultObj.exitCode) ?? extractIntegerExitCode(resultObj.exit_code)
         : null);
 
-    if (exitCode === null && toolResultText) {
+    if (
+      exitCode === null &&
+      toolResultText &&
+      !/^\s*Tool is running as a background task\b/i.test(toolResultText)
+    ) {
       const m = toolResultText.match(/Command exited with code (-?\d+)/i);
       if (m && m[1]) {
         exitCode = extractIntegerExitCode(m[1]);
@@ -2494,6 +2764,10 @@ export const antigravityAdapter = {
 
   readTranscriptIncremental(transcriptPath, lastByteOffset = 0, options = {}) {
     return readTranscriptIncremental(transcriptPath, lastByteOffset, options);
+  },
+
+  readBackgroundTaskCompletions(transcriptPath, taskIds = [], options = {}) {
+    return readBackgroundTaskCompletions(transcriptPath, taskIds, options);
   },
 
   discoverBrainRoots(options = {}) {

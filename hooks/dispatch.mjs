@@ -200,8 +200,22 @@ const SHELL_WRITE_OR_MUTATE_FLAGS = new Set([
 ]);
 
 const WRAPPER_CMD_RE = /(?:^|[\s'"])(?:[^'"\s]*[\\/])?(?:fold-run|sober-run|run-wrapper)\.mjs(?:[\s'"]|$)/i;
+const SAFE_BG_TASK_ID_RE = /^[A-Za-z0-9_-]{4,128}\/task-[A-Za-z0-9_-]{1,32}$/;
+const BG_TASK_ID_EXTRACT_RE = /\btask id[:\s]+["']?([A-Za-z0-9_-]{4,128}\/task-[A-Za-z0-9_-]{1,32})["']?/i;
 const PROMPT_BURST_DEDUPE_MS = 2_000;
 const TRANSCRIPT_TAIL_ASSIST_BYTES = 32 * 1024;
+
+function extractBackgroundTaskId(text, convId) {
+  const cleanConv = safeStr(convId);
+  if (!cleanConv || typeof text !== 'string' || !text) return '';
+  const m = BG_TASK_ID_EXTRACT_RE.exec(text);
+  if (!m || !m[1]) return '';
+  const taskId = m[1].trim();
+  if (!SAFE_BG_TASK_ID_RE.test(taskId)) return '';
+  // Require strict conversation ownership prefix (`<convId>/task-...`)
+  if (!taskId.toLowerCase().startsWith(`${cleanConv.toLowerCase()}/task-`)) return '';
+  return taskId;
+}
 
 function safeStr(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -1000,6 +1014,30 @@ function handlePreTool(adapter, norm, config, dataDir) {
     ensureRepoBaselineAnchored(dataDir, convId, baseCwd);
   }
   if (convId && norm.commandLine) {
+    // Snapshot transcript EOF strictly BEFORE launching a shell command on Antigravity
+    // so a backgrounded verification finishing right after 10.0s (before PostToolUse starts)
+    // is never dropped by the replay-protection `minOffset` check.
+    if (adapter.id === 'antigravity') {
+      try {
+        const prevDisp = loadDispatchState(dataDir).conversations[convId] || null;
+        const knownTxPath = safeStr(norm.transcriptPath || prevDisp?.transcriptPath);
+        if (knownTxPath && isNotSymlink(knownTxPath)) {
+          const txStat = safeStat(knownTxPath);
+          if (txStat && txStat.isFile()) {
+            const snapOffset = Math.max(Number(prevDisp?.transcriptByteOffset || 0), txStat.size);
+            updateDispatchState(dataDir, (state, stamp, makeEmpty) => {
+              const entry = state.conversations[convId] || makeEmpty();
+              if (!entry.transcriptPath) entry.transcriptPath = knownTxPath.slice(0, 320);
+              entry.lastPreToolTranscriptOffset = snapOffset;
+              entry.updatedAt = stamp;
+              state.conversations[convId] = entry;
+            });
+          }
+        }
+      } catch {
+        // Best-effort pre-tool transcript offset snapshot
+      }
+    }
     const syncDir = extractGitSyncTargetDir(norm.commandLine, baseCwd);
     if (syncDir) {
       recordPendingCleanGitSync(dataDir, convId, syncDir);
@@ -1179,6 +1217,75 @@ function handlePostTool(adapter, norm, config, dataDir) {
           category: outcome.category || 'test',
           cwd: projectRoot || baseCwd,
         });
+      } else if (outcome.reason === 'background_incomplete') {
+        // Antigravity backgrounds commands >10s (always with `exitCode === null`) and never
+        // re-fires PostToolUse when they finish. Require `norm.exitCode === null`, reject any
+        // already-reconciled taskId, and capture launch-time fingerprint + transcript byte offset
+        // so handleStop can reconcile only genuinely new completions with anti-cheat & TOCTOU guards.
+        if (adapter.id === 'antigravity' && norm.exitCode === null) {
+          const taskId = extractBackgroundTaskId(norm.toolResultText, convId);
+          if (taskId) {
+            const prevConvDisp = loadDispatchState(dataDir).conversations[convId] || null;
+            const alreadyUsed = Array.isArray(prevConvDisp?.reconciledBackgroundTaskIds)
+              && prevConvDisp.reconciledBackgroundTaskIds.includes(taskId);
+            if (!alreadyUsed) {
+              const launchedWsInfo = computeWorkspaceCodeFingerprint(
+                projectRoot,
+                convState?.editedFiles || [],
+                baseCwd,
+                null,
+                baselineDirtyByRepo,
+              );
+              const knownTxPath = safeStr(norm.transcriptPath || prevConvDisp?.transcriptPath);
+              const txStat =
+                knownTxPath && isNotSymlink(knownTxPath) ? safeStat(knownTxPath) : null;
+              const liveTxSize = txStat && txStat.isFile() ? txStat.size : 0;
+              const preToolOffset =
+                prevConvDisp &&
+                prevConvDisp.lastPreToolTranscriptOffset !== null &&
+                prevConvDisp.lastPreToolTranscriptOffset !== undefined
+                  ? Number(prevConvDisp.lastPreToolTranscriptOffset)
+                  : null;
+              // Prefer the PreToolUse transcript offset snapshot (strictly before command launch)
+              // to avoid dropping genuine completions arriving at ~10.05s before PostToolUse starts;
+              // fall back to live EOF when PreToolUse did not run.
+              const launchedTranscriptOffset =
+                preToolOffset !== null
+                  ? Math.max(Number(prevConvDisp?.transcriptByteOffset || 0), preToolOffset)
+                  : Math.max(Number(prevConvDisp?.transcriptByteOffset || 0), liveTxSize);
+              const qidForBg = extractedQid || derivedQid || '';
+              try {
+                updateDispatchState(dataDir, (state, stamp, makeEmpty) => {
+                  const entry = state.conversations[convId] || makeEmpty();
+                  if ((entry.reconciledBackgroundTaskIds || []).includes(taskId)) return;
+                  if (knownTxPath && !entry.transcriptPath) {
+                    entry.transcriptPath = knownTxPath.slice(0, 320);
+                  }
+                  const filtered = (entry.pendingBackgroundVerifications || []).filter(
+                    (item) => item.taskId !== taskId,
+                  );
+                  filtered.push({
+                    taskId,
+                    qid: qidForBg,
+                    command: norm.commandLine.slice(0, 1024),
+                    category: outcome.category || 'test',
+                    projectRoot: projectRoot || '',
+                    cwd: baseCwd || '',
+                    launchedFingerprint: launchedWsInfo.fingerprint || '',
+                    launchedWriteSeq: Number(convState?.lastWriteSeq || 0),
+                    launchedTranscriptOffset,
+                    launchedAtMs: Date.now(),
+                  });
+                  entry.pendingBackgroundVerifications = filtered.slice(-8);
+                  entry.updatedAt = stamp;
+                  state.conversations[convId] = entry;
+                });
+              } catch {
+                // Best-effort pending background verification tracking
+              }
+            }
+          }
+        }
       } else {
         recordVerificationResult(dataDir, convId, {
           passed: false,
@@ -1417,6 +1524,9 @@ function handlePreInvocation(adapter, norm, config, dataDir) {
   if (convId) {
     activeConvDispatch = updateDispatchState(dataDir, (state, stamp, makeEmpty) => {
       const entry = state.conversations[convId] || makeEmpty();
+      if (norm.transcriptPath) {
+        entry.transcriptPath = norm.transcriptPath.slice(0, 320);
+      }
       if (tailResult?.ok) {
         entry.transcriptByteOffset = tailResult.nextByteOffset;
         entry.transcriptState = {
@@ -1431,6 +1541,7 @@ function handlePreInvocation(adapter, norm, config, dataDir) {
         entry.epochCounter += 1;
         entry.epochId = `epoch-${entry.epochCounter}`;
         entry.stopBlocksInEpoch = 0;
+        entry.lastPreToolTranscriptOffset = null;
         if (norm.invocationKey) {
           entry.lastInvocationKeys = [...entry.lastInvocationKeys, norm.invocationKey].slice(-16);
         }
@@ -1643,6 +1754,19 @@ function handlePreInvocation(adapter, norm, config, dataDir) {
           entry.updatedAt = stamp;
           state.conversations[convId] = entry;
         });
+      }
+    }
+    // Drain any feedback enqueued during the previous turn's Stop (e.g., non-blocking unverified reminder)
+    if (isGenuineNewHumanTurn && convId) {
+      const queuedFeedback = drainFeedback(dataDir, convId);
+      if (Array.isArray(queuedFeedback) && queuedFeedback.length > 0) {
+        const seenMd = new Set(mdParts);
+        for (const item of queuedFeedback) {
+          const md = safeStr(item?.markdown || item?.message);
+          if (!md || seenMd.has(md)) continue;
+          seenMd.add(md);
+          mdParts.push(md);
+        }
       }
     }
   }
@@ -1877,20 +2001,189 @@ function syncColdSessionShard(adapter, norm, convState, verdict, lastAssistantTe
   });
 }
 
+function reconcileAntigravityBackgroundVerifications(
+  adapter,
+  norm,
+  config,
+  dataDir,
+  convId,
+  convDispatch,
+  baselineDirtyByRepo,
+) {
+  if (adapter.id !== 'antigravity' || !convId || !isSafeKey(convId)) return false;
+  const pendingList = Array.isArray(convDispatch?.pendingBackgroundVerifications)
+    ? convDispatch.pendingBackgroundVerifications
+    : [];
+  if (pendingList.length === 0) return false;
+
+  const alreadyReconciled = new Set(
+    Array.isArray(convDispatch?.reconciledBackgroundTaskIds)
+      ? convDispatch.reconciledBackgroundTaskIds
+      : [],
+  );
+  const resolvedIds = new Set();
+  const remaining = [];
+  for (const pending of pendingList) {
+    if (!pending || !pending.taskId) continue;
+    if (alreadyReconciled.has(pending.taskId)) {
+      resolvedIds.add(pending.taskId);
+      continue;
+    }
+    if (pending.qid && hasHandledQid(dataDir, pending.qid)) {
+      // Already classified & recorded directly by bin/fold-run.mjs upon completion
+      resolvedIds.add(pending.taskId);
+      continue;
+    }
+    remaining.push(pending);
+  }
+
+  let reconciledAny = false;
+  const txPath = safeStr(norm.transcriptPath || convDispatch?.transcriptPath);
+  if (
+    remaining.length > 0 &&
+    txPath &&
+    typeof adapter.readBackgroundTaskCompletions === 'function'
+  ) {
+    const minOffsetByTaskId = Object.create(null);
+    for (const p of remaining) {
+      minOffsetByTaskId[p.taskId] = Number(p.launchedTranscriptOffset || 0);
+    }
+    const completions = adapter.readBackgroundTaskCompletions(
+      txPath,
+      remaining.map((p) => p.taskId),
+      { minOffsetByTaskId },
+    );
+    for (const pending of remaining) {
+      const comp = completions[pending.taskId];
+      if (!comp) continue;
+      resolvedIds.add(pending.taskId);
+      if (comp.status === 'canceled') continue;
+      if (comp.status !== 'finished') continue;
+
+      const convNow = getConversationRuntime(dataDir, convId);
+      const liveCwd = pending.cwd || norm.cwd || norm.workspacePath || convNow?.cwd || '';
+      const liveProjectRoot = resolveProjectRootForFiles(convNow?.editedFiles || [], liveCwd);
+      const projectConfig = loadProjectGateConfig(liveProjectRoot);
+
+      const bgOutcome = classifyVerificationOutcome({
+        commandLine: pending.command,
+        exitCode: comp.exitCode,
+        // A finished Antigravity background task MUST carry a verified host exit code 0;
+        // null/unparseable exit codes (e.g. `Command timed out.`) ALWAYS fail closed.
+        hasExplicitError: comp.exitCode !== 0,
+        timedOut: /^\s*Command timed out\b/im.test(comp.outputText || ''),
+        outputText: comp.outputText,
+        projectRoot: liveProjectRoot,
+        cwd: liveCwd,
+        editedFiles: convNow?.editedFiles || [],
+        baselineDirtyByRepo,
+        projectConfig,
+        runAntiCheat: config.antiCheatEnabled !== false,
+        antiCheatOptions: {
+          disabledRules: projectConfig.disabledRules,
+          ignorePaths: projectConfig.ignorePaths,
+        },
+      });
+
+      if (!bgOutcome.isVerification) continue;
+
+      if (bgOutcome.verified) {
+        const liveWsInfo = computeWorkspaceCodeFingerprint(
+          liveProjectRoot,
+          convNow?.editedFiles || [],
+          liveCwd,
+          null,
+          baselineDirtyByRepo,
+        );
+        const liveWriteSeq = Number(convNow?.lastWriteSeq || 0);
+        const sameProjectRoot =
+          !pending.projectRoot ||
+          !liveProjectRoot ||
+          normalizedRealRepoKey(pending.projectRoot) === normalizedRealRepoKey(liveProjectRoot);
+        const workspaceUnchanged =
+          sameProjectRoot &&
+          liveWriteSeq <= pending.launchedWriteSeq &&
+          liveWsInfo.fingerprint === pending.launchedFingerprint;
+
+        if (workspaceUnchanged) {
+          recordVerificationResult(dataDir, convId, {
+            passed: true,
+            genuine: true,
+            fakeGreen: false,
+            fingerprint: liveWsInfo.fingerprint,
+            command: pending.command,
+            category: bgOutcome.category || pending.category || 'test',
+            cwd: liveProjectRoot || liveCwd,
+          });
+          reconciledAny = true;
+        }
+      } else {
+        recordVerificationResult(dataDir, convId, {
+          passed: false,
+          genuine: false,
+          fakeGreen: Boolean(bgOutcome.fakeGreen),
+          command: pending.command,
+          category: bgOutcome.category || pending.category || 'test',
+          cwd: liveProjectRoot || liveCwd,
+        });
+        reconciledAny = true;
+      }
+    }
+  }
+
+  if (resolvedIds.size > 0) {
+    try {
+      updateDispatchState(dataDir, (state, stamp, makeEmpty) => {
+        const entry = state.conversations[convId] || makeEmpty();
+        if (txPath && !entry.transcriptPath) {
+          entry.transcriptPath = txPath.slice(0, 320);
+        }
+        entry.pendingBackgroundVerifications = (entry.pendingBackgroundVerifications || []).filter(
+          (item) => !resolvedIds.has(item.taskId),
+        );
+        const mergedReconciled = [
+          ...(entry.reconciledBackgroundTaskIds || []),
+          ...Array.from(resolvedIds),
+        ];
+        entry.reconciledBackgroundTaskIds = mergedReconciled.slice(-64);
+        entry.updatedAt = stamp;
+        state.conversations[convId] = entry;
+      });
+    } catch {
+      // Best-effort cleanup of resolved background verifications
+    }
+  }
+
+  return reconciledAny;
+}
+
 function handleStop(adapter, norm, config, dataDir) {
   // 1. Subagents bypass stop verification gate and shard sync
   if (norm.isSubagent) return {};
   if (config.enabled === false) return {};
 
   const convId = safeStr(norm.conversationId);
-  const convState = convId ? getConversationRuntime(dataDir, convId) : null;
   const baselineDirtyByRepo = convId ? loadRepoBaselineSnapshots(dataDir, convId) : null;
   const dispatchState = loadDispatchState(dataDir);
   const convDispatch = (convId && dispatchState.conversations[convId]) || null;
+
+  // 1b. Reconcile any >10s backgrounded Antigravity verification tasks from transcript SYSTEM_MESSAGE
+  reconcileAntigravityBackgroundVerifications(
+    adapter,
+    norm,
+    config,
+    dataDir,
+    convId,
+    convDispatch,
+    baselineDirtyByRepo,
+  );
+
+  const convState = convId ? getConversationRuntime(dataDir, convId) : null;
   const lastAssistantText = extractLastAssistantText(norm);
 
   // 2. Evaluate anti-fake-green Stop verification gate FIRST
   const verdict = evaluateStopGate({
+    host: adapter.id,
     config,
     convState,
     baselineDirtyByRepo,
@@ -1909,7 +2202,7 @@ function handleStop(adapter, norm, config, dataDir) {
     if (convId) {
       recordStopDecision(dataDir, convId, {
         action: 'block',
-        fingerprint: verdict.currentFingerprint,
+        fingerprint: verdict.nudgeFingerprint || verdict.currentFingerprint,
       });
       if (verdict.antiCheatFindings && verdict.antiCheatFindings.length > 0) {
         updateRuntimeState(dataDir, (rt) => {
@@ -1929,6 +2222,33 @@ function handleStop(adapter, norm, config, dataDir) {
       shouldContinue: true,
       reason: verdict.reason,
     };
+  }
+
+  // 2b. Non-blocking Stop warning (`anti-cheat-only` mode on Antigravity):
+  // never force-continue or swallow the agent's reply; queue a one-time 0-token reminder per fingerprint.
+  if (verdict.action === 'warn') {
+    if (convId) {
+      recordStopDecision(dataDir, convId, {
+        action: 'warn',
+        fingerprint: verdict.nudgeFingerprint || verdict.currentFingerprint,
+      });
+      if (
+        adapter.capabilities?.zeroTokenInlineFeedback === 'native' &&
+        config.feedbackEnabled !== false &&
+        verdict.warningMarkdown
+      ) {
+        enqueueFeedback(dataDir, convId, {
+          kind: 'unverified_warn',
+          markdown: verdict.warningMarkdown,
+        });
+      }
+      try {
+        syncColdSessionShard(adapter, norm, convState, verdict, lastAssistantText, dataDir);
+      } catch {
+        // Cold shard sync failure must never block graceful stop
+      }
+    }
+    return { action: 'allow' };
   }
 
   // 3. Stop allowed -> record allow and perform incremental cold session shard sync

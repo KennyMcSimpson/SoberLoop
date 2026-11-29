@@ -26,6 +26,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   enabled: true,
   foldEnabled: true,
   stopGateEnabled: true,
+  stopGateMode: 'auto',
   feedbackEnabled: true,
   loopGuardEnabled: true,
   antiCheatEnabled: true,
@@ -40,6 +41,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   handoffTtlMs: 4 * 60 * 60 * 1000,
   contextWatermarkWarn: 120_000,
 });
+
+const VALID_STOP_GATE_MODES = new Set(['auto', 'strict', 'anti-cheat-only']);
 
 const MAX_RUNTIME_STATE_BYTES = 76_000;
 const HARD_MAX_RUNTIME_STATE_BYTES = 80 * 1024 - 1;
@@ -168,6 +171,15 @@ function sanitizeConfig(raw, base = DEFAULT_CONFIG) {
   for (const key of Object.keys(DEFAULT_CONFIG)) {
     if (!Object.prototype.hasOwnProperty.call(raw, key)) continue;
     const val = raw[key];
+    if (key === 'stopGateMode') {
+      if (typeof val === 'string') {
+        const normMode = val.trim().toLowerCase();
+        if (VALID_STOP_GATE_MODES.has(normMode)) {
+          next.stopGateMode = normMode;
+        }
+      }
+      continue;
+    }
     if (BOOLEAN_CONFIG_KEYS.has(key)) {
       if (typeof val === 'boolean') {
         next[key] = val;
@@ -1124,6 +1136,7 @@ export function recordStopDecision(dataDir, conversationId, decisionOrFingerprin
 
   const action = safeStr(dec.action).toLowerCase() || 'block';
   const isIntervention = action === 'block' || action === 'nudge' || action === 'deny';
+  const isNonBlockingWarn = action === 'warn';
 
   return updateRuntimeState(dataDir, (state, stamp) => {
     const conv = state.conversations[convId] || normalizeConversationRuntime(convId, null);
@@ -1143,6 +1156,14 @@ export function recordStopDecision(dataDir, conversationId, decisionOrFingerprin
       conv.lastNudgeTier = nextTier;
       conv.lastNudgedAt = stamp;
       state.totals.totalStopInterventions += 1;
+    } else if (isNonBlockingWarn) {
+      const fp = safeStr(dec.fingerprint).slice(0, 64);
+      if (fp) {
+        conv.lastNudgedFingerprint = fp;
+        conv.lastNudgeTier = 1;
+        conv.lastNudgedAt = stamp;
+      }
+      state.totals.totalStopAllows += 1;
     } else {
       state.totals.totalStopAllows += 1;
     }

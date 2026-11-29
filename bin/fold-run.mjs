@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { evaluateTokensAllowlist } from '../core/allowlist.mjs';
 import { resolveDirectExecutable, runCommandDirect } from '../core/exec-runner.mjs';
 import { archiveOutputToRingSlot, foldCommandOutput } from '../core/fold-engine.mjs';
-import { resolveDefaultDataDir } from '../core/fs-utils.mjs';
+import { canonicalFileKey, canonicalRealKey, resolveDefaultDataDir } from '../core/fs-utils.mjs';
 import { evaluateErrorLoop } from '../core/rot-probes.mjs';
 import {
   enqueueFeedback,
@@ -195,6 +195,31 @@ export function runFoldWrapper(argv, io = {}) {
     return { exitCode: 127, error: resolvedExe.reason };
   }
 
+  // Capture pre-execution workspace fingerprint & write sequence to close mid-flight edit TOCTOU
+  // (e.g., an agent modifying source code while a >10s backgrounded fold-run verification is still running).
+  let preSnapshot = null;
+  if (convId) {
+    try {
+      const preConv = getConversationRuntime(dataDir, convId);
+      const preBaselineDirtyByRepo = loadRepoBaselineSnapshots(dataDir, convId);
+      const preProjectRoot = resolveProjectRootForFiles(preConv?.editedFiles || [], cwd);
+      const preWsInfo = computeWorkspaceCodeFingerprint(
+        preProjectRoot,
+        preConv?.editedFiles || [],
+        cwd,
+        null,
+        preBaselineDirtyByRepo,
+      );
+      preSnapshot = {
+        projectRoot: preProjectRoot || '',
+        fingerprint: preWsInfo.fingerprint || '',
+        writeSeq: Number(preConv?.lastWriteSeq || 0),
+      };
+    } catch {
+      preSnapshot = null;
+    }
+  }
+
   const execArgs = [...resolvedExe.prefixArgs, ...realTokens.slice(1)];
   const execRes = runCommandDirect(resolvedExe.executable, execArgs, { cwd });
 
@@ -338,15 +363,31 @@ export function runFoldWrapper(argv, io = {}) {
             null,
             baselineDirtyByRepo,
           );
-          recordVerificationResult(dataDir, convId, {
-            passed: true,
-            genuine: true,
-            fakeGreen: false,
-            fingerprint: wsInfo.fingerprint,
-            command: displayCommand,
-            category: outcome.category || category,
-            cwd: projectRoot || cwd,
-          });
+          const postWriteSeq = Number(convState?.lastWriteSeq || 0);
+          const preRootKey = preSnapshot?.projectRoot
+            ? canonicalRealKey(preSnapshot.projectRoot) || canonicalFileKey(preSnapshot.projectRoot)
+            : '';
+          const postRootKey = projectRoot
+            ? canonicalRealKey(projectRoot) || canonicalFileKey(projectRoot)
+            : '';
+          const sameRoot = !preRootKey || !postRootKey || preRootKey === postRootKey;
+          const unchangedDuringRun =
+            Boolean(preSnapshot) &&
+            sameRoot &&
+            postWriteSeq <= preSnapshot.writeSeq &&
+            (wsInfo.fingerprint || '') === preSnapshot.fingerprint;
+
+          if (unchangedDuringRun) {
+            recordVerificationResult(dataDir, convId, {
+              passed: true,
+              genuine: true,
+              fakeGreen: false,
+              fingerprint: wsInfo.fingerprint,
+              command: displayCommand,
+              category: outcome.category || category,
+              cwd: projectRoot || cwd,
+            });
+          }
         } else {
           recordVerificationResult(dataDir, convId, {
             passed: false,
