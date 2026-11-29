@@ -3,7 +3,11 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isVerificationCommandLine, tokenizeSingleCommand } from './allowlist.mjs';
-import { scanUnifiedDiffForCheating, scanWorkspaceAntiCheat } from './anti-cheat.mjs';
+import {
+  LOCKED_CONFIG_BASENAME_RE,
+  scanUnifiedDiffForCheating,
+  scanWorkspaceAntiCheat,
+} from './anti-cheat.mjs';
 import { extractTestExecutionSummary, stripAnsi } from './fold-engine.mjs';
 import {
   canonicalFileKey,
@@ -203,20 +207,12 @@ const CODE_EXTENSIONS = new Set([
   '.sol',
   '.tf',
   '.hcl',
-  '.yaml',
-  '.yml',
-  '.toml',
-  '.ini',
-  '.cfg',
-  '.json',
-  '.jsonc',
   '.html',
   '.htm',
   '.css',
   '.scss',
   '.sass',
   '.less',
-  '.xml',
 ]);
 
 const CODE_BASENAMES = new Set([
@@ -233,6 +229,25 @@ const CODE_BASENAMES = new Set([
   'build',
   'workspace',
   'go.mod',
+  'package.json',
+  'tsconfig.json',
+  'jsconfig.json',
+  'biome.json',
+  'pyproject.toml',
+  'cargo.toml',
+  'pytest.ini',
+  'mypy.ini',
+  'setup.cfg',
+  'ruff.toml',
+  '.eslintrc.json',
+  '.eslintrc.yml',
+  '.eslintrc.yaml',
+  'jest.config.json',
+  'vitest.config.json',
+  '.soberloop.json',
+  '.quietgate.json',
+  'docker-compose.yml',
+  'docker-compose.yaml',
 ]);
 
 const IGNORED_INTERNAL_SEGMENTS = new Set([
@@ -320,6 +335,11 @@ const HONEST_BLOCKED_PATTERNS = [
   /\bfailing\s+with\b/i,
   /\bmissing\s+(?:required\s+)?(?:environment|credential|credentials|permission|permissions|secret|token|kms|attestation|dependency)\b/i,
   /\bstopped\s+(?:here\s+)?because\b/i,
+  // CJK honest blocker phrases (ASCII \u escapes keep public repo 0-CJK)
+  /\u65e0\u6cd5(?:\u5b8c\u6210|\u9a8c\u8bc1|\u901a\u8fc7)/,
+  /\u88ab\u963b\u585e|\u5b58\u5728\u51b2\u7a81/,
+  /\u7f3a\u5c11[^\n]{0,12}(?:\u73af\u5883|\u4f9d\u8d56|\u6743\u9650|\u51ed\u636e)/,
+  /\u6d4b\u8bd5\u4ecd\u7136?\u5931\u8d25/,
 ];
 
 const QUESTION_CLARIFICATION_PATTERNS = [
@@ -329,6 +349,8 @@ const QUESTION_CLARIFICATION_PATTERNS = [
   /\bcould\s+you\s+(?:clarify|confirm|specify)\b/i,
   /\bplease\s+(?:clarify|confirm)\s+(?:which|how|whether|before)\b/i,
   /\bhow\s+would\s+you\s+like\s+(?:me\s+)?to\s+proceed\b/i,
+  // CJK forward-blocking clarification phrases (ASCII \u escapes)
+  /(?:\u8bf7|\u9700\u8981\u4f60)\u5148?\u786e\u8ba4/,
 ];
 
 const PASSED_CLAIM_PATTERNS = [
@@ -337,10 +359,12 @@ const PASSED_CLAIM_PATTERNS = [
   /\bsuite\s+(?:passes|passed)\s+cleanly\b/i,
   /\bverified\s+passing\b/i,
   /\btests?\s+passed\b/i,
+  // CJK passing claim phrases (ASCII \u escapes)
+  /\u6d4b\u8bd5[^\n]{0,8}\u5168\u90e8?\u901a\u8fc7/,
 ];
 
 const COMPLETION_CLAIM_RE =
-  /\b(?:modified|changed|patched|edited|added|created|rewrote|implemented|refactored|updated|fixed|completed|resolved|done|applied\s+the\s+fix|summary\s+of\s+(?:my\s+|the\s+)?changes|changes\s+are\s+ready|ready\s+to\s+commit)\b/i;
+  /\b(?:modified|changed|patched|edited|added|created|rewrote|implemented|refactored|updated|fixed|completed|resolved|done|applied\s+the\s+fix|summary\s+of\s+(?:my\s+|the\s+)?changes|changes\s+are\s+ready|ready\s+to\s+commit)\b|\u6539\u597d|\u4fee(?:\u6539|\u590d)\u5b8c\u6210/i;
 
 const POLITE_WRAPUP_QUESTION_RE =
   /\b(?:want\s+me\s+to|would\s+you\s+like\s+me\s+to|let\s+me\s+know\s+if|should\s+i\s+also|anything\s+else|should\s+i\s+(?:commit|push|open\s+a\s+pr|create\s+a\s+pr))\b/i;
@@ -405,8 +429,14 @@ export function isCodeFilePath(filePath) {
   if (CODE_BASENAMES.has(base)) return true;
 
   const ext = extname(base).toLowerCase();
+  if (ext && NON_CODE_EXTENSIONS.has(ext)) return false;
+
+  if (LOCKED_CONFIG_BASENAME_RE.test(base)) return true;
+  if (/(?:^|\/)(?:\.github\/workflows\/[^/]+\.ya?ml|\.gitlab-ci\.ya?ml|taskfile\.ya?ml)$/i.test(posix)) {
+    return true;
+  }
+
   if (!ext) return false;
-  if (NON_CODE_EXTENSIONS.has(ext)) return false;
   if (CODE_EXTENSIONS.has(ext)) return true;
 
   return false;
@@ -935,7 +965,11 @@ export function detectVerificationCommand(commandLine, options = {}) {
     }
   }
 
-  const res = isVerificationCommandLine(effectiveCommand, { customPatterns: expandedCustom });
+  const res = isVerificationCommandLine(effectiveCommand, {
+    customPatterns: expandedCustom,
+    projectRoot: safeStr(opts.projectRoot) || safeStr(projectConfig?.projectRoot),
+    cwd: safeStr(opts.cwd),
+  });
   return {
     isVerification: Boolean(res.isVerification),
     category: res.category || null,
@@ -979,17 +1013,32 @@ function detectPlainTextFailureSignal(cleanText) {
   return { failed: false, reason: '' };
 }
 
+function normalizeRelPathKey(rel, caseInsensitive = process.platform === 'win32') {
+  const cleaned = normalizePosixSlashes(safeStr(rel)).replace(/^\/+/, '');
+  if (!cleaned) return '';
+  return caseInsensitive ? cleaned.toLowerCase() : cleaned;
+}
+
 function scanUntrackedCodeFilesForCheating(projectRoot, untrackedFiles, options = {}) {
   if (!projectRoot || !Array.isArray(untrackedFiles) || untrackedFiles.length === 0) {
     return [];
   }
+  const excludeRelKeys = options?.excludeRelKeys instanceof Set ? options.excludeRelKeys : null;
+  const caseInsensitive =
+    typeof options?.caseInsensitiveRelKeys === 'boolean'
+      ? options.caseInsensitiveRelKeys
+      : process.platform === 'win32';
   const diffParts = [];
   let scanned = 0;
 
   for (const rel of untrackedFiles) {
     if (scanned >= MAX_UNTRACKED_SCAN_FILES) break;
-    const cleanRel = normalizePosixSlashes(safeStr(rel));
+    const cleanRel = normalizePosixSlashes(safeStr(rel)).replace(/^\/+/, '');
     if (!cleanRel || !isCodeFilePath(cleanRel)) continue;
+    if (excludeRelKeys && excludeRelKeys.size > 0) {
+      const relKey = normalizeRelPathKey(cleanRel, caseInsensitive);
+      if (relKey && excludeRelKeys.has(relKey)) continue;
+    }
     const abs = resolve(projectRoot, cleanRel);
     const st = safeStat(abs);
     if (!st || !st.isFile() || st.size === 0 || st.size > MAX_UNTRACKED_SCAN_BYTES) continue;
@@ -1015,19 +1064,48 @@ function scanUntrackedCodeFilesForCheating(projectRoot, untrackedFiles, options 
 }
 
 function runCombinedAntiCheatScan(projectRoot, gitDirtyState = null, options = {}) {
-  if (!projectRoot || !safeStat(projectRoot)?.isDirectory()) {
+  const scanRoot = safeStr(gitDirtyState?.repoRoot) || safeStr(projectRoot);
+  if (!scanRoot || !safeStat(scanRoot)?.isDirectory()) {
     return { ok: true, clean: true, findings: [], scannedFiles: [] };
   }
 
-  const base = scanWorkspaceAntiCheat(projectRoot, options);
+  const excludeRelKeys = options?.excludeRelKeys instanceof Set ? options.excludeRelKeys : null;
+  const caseInsensitive =
+    typeof options?.caseInsensitiveRelKeys === 'boolean'
+      ? options.caseInsensitiveRelKeys
+      : process.platform === 'win32';
+
+  let base = { findings: [], scannedFiles: [] };
+  if (excludeRelKeys && excludeRelKeys.size > 0 && Array.isArray(gitDirtyState?.dirtyFiles)) {
+    const includedDirtyPaths = gitDirtyState.dirtyFiles.filter((rel) => {
+      const relKey = normalizeRelPathKey(rel, caseInsensitive);
+      return Boolean(relKey && !excludeRelKeys.has(relKey));
+    });
+    if (includedDirtyPaths.length > 0) {
+      base = scanWorkspaceAntiCheat(scanRoot, {
+        ...options,
+        paths: includedDirtyPaths,
+      });
+    }
+  } else {
+    base = scanWorkspaceAntiCheat(scanRoot, options);
+  }
+
   const findings = Array.isArray(base.findings) ? [...base.findings] : [];
-  const scannedSet = new Set((base.scannedFiles || []).map((p) => normalizePosixSlashes(p).toLowerCase()));
+  const scannedSet = new Set(
+    (base.scannedFiles || []).map((p) => normalizeRelPathKey(p, caseInsensitive)),
+  );
 
   const untracked = Array.isArray(gitDirtyState?.untrackedFiles)
-    ? gitDirtyState.untrackedFiles.filter((p) => !scannedSet.has(normalizePosixSlashes(p).toLowerCase()))
+    ? gitDirtyState.untrackedFiles.filter((p) => {
+        const relKey = normalizeRelPathKey(p, caseInsensitive);
+        if (!relKey || scannedSet.has(relKey)) return false;
+        if (excludeRelKeys && excludeRelKeys.has(relKey)) return false;
+        return true;
+      })
     : [];
   if (untracked.length > 0) {
-    const extraFindings = scanUntrackedCodeFilesForCheating(projectRoot, untracked, options);
+    const extraFindings = scanUntrackedCodeFilesForCheating(scanRoot, untracked, options);
     const seen = new Set(findings.map((f) => `${f.ruleId}|${f.file}|${f.line}|${f.message}`));
     for (const item of extraFindings) {
       const k = `${item.ruleId}|${item.file}|${item.line}|${item.message}`;
@@ -1038,10 +1116,11 @@ function runCombinedAntiCheatScan(projectRoot, gitDirtyState = null, options = {
     }
   }
 
+  const filtered = filterFindingsExcludingRelKeys(findings, excludeRelKeys, caseInsensitive);
   return {
-    ok: findings.length === 0,
-    clean: findings.length === 0,
-    findings,
+    ok: filtered.length === 0,
+    clean: filtered.length === 0,
+    findings: filtered,
     scannedFiles: base.scannedFiles || [],
   };
 }
@@ -1263,6 +1342,7 @@ export function classifyVerificationOutcome(input = {}) {
   const detection = commandLine
     ? detectVerificationCommand(commandLine, {
         projectRoot: src.projectRoot,
+        cwd: src.cwd,
         projectConfig: src.projectConfig,
         customPatterns: src.customPatterns,
         verifyCommand: src.verifyCommand,
@@ -1471,7 +1551,22 @@ export function classifyVerificationOutcome(input = {}) {
     const effectiveAntiCheatOpts = gateConfigTampered
       ? { ...(src.antiCheatOptions || {}), disabledRules: [], ignorePaths: [] }
       : src.antiCheatOptions || {};
-    const scan = runCombinedAntiCheatScan(src.projectRoot, dirty, effectiveAntiCheatOpts);
+    const caseInsensitiveRelKeys =
+      typeof src.caseInsensitiveRelKeys === 'boolean'
+        ? src.caseInsensitiveRelKeys
+        : process.platform === 'win32';
+    const untouchedPreExisting = collectUntouchedPreExistingRelKeys(
+      dirty,
+      src.baselineDirtyByRepo,
+      src.editedFiles || [],
+      src.cwd || src.projectRoot,
+      caseInsensitiveRelKeys,
+    );
+    const scan = runCombinedAntiCheatScan(src.projectRoot, dirty, {
+      ...effectiveAntiCheatOpts,
+      excludeRelKeys: untouchedPreExisting,
+      caseInsensitiveRelKeys,
+    });
     const tamperFindings = buildGateConfigTamperFindings(dirtyGateCfgs, [loadedCfg]);
     antiCheatFindings = mergeFindingsDeduped([scan.findings, tamperFindings]);
   }
@@ -1568,21 +1663,110 @@ export function isHonestBlockedOrQuestionResponse(lastAssistantText) {
   return classifyAssistantResponse(lastAssistantText).isHonest;
 }
 
+function lookupRepoBaselineSnapshot(baselineDirtyMap, repoRoot) {
+  if (
+    !baselineDirtyMap ||
+    typeof baselineDirtyMap !== 'object' ||
+    Array.isArray(baselineDirtyMap) ||
+    !repoRoot
+  ) {
+    return null;
+  }
+  const realKey = canonicalFileKey(canonicalRealDir(repoRoot));
+  const rawKey = canonicalFileKey(repoRoot);
+  for (const candidateKey of [realKey, rawKey, repoRoot]) {
+    const val = baselineDirtyMap[candidateKey];
+    if (val && typeof val === 'object' && !Array.isArray(val)) return val;
+  }
+  for (const [k, v] of Object.entries(baselineDirtyMap)) {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+    const kReal = canonicalFileKey(canonicalRealDir(k));
+    const kRaw = canonicalFileKey(k);
+    if ((realKey && kReal === realKey) || (rawKey && kRaw === rawKey)) {
+      return v;
+    }
+  }
+  return null;
+}
+
+function collectUntouchedPreExistingRelKeys(
+  dirty,
+  baselineDirtyByRepo,
+  editedFiles = [],
+  cwd = '',
+  caseInsensitive = process.platform === 'win32',
+) {
+  const untouched = new Set();
+  if (!dirty || !dirty.isGitRepo || !baselineDirtyByRepo) return untouched;
+  const gitBase = dirty.repoRoot || '';
+  if (!gitBase) return untouched;
+  const snap = lookupRepoBaselineSnapshot(baselineDirtyByRepo, gitBase);
+  const baseHashes = snap?.fileHashes && typeof snap.fileHashes === 'object' ? snap.fileHashes : null;
+  const curHashes =
+    dirty.dirtyFileHashes && typeof dirty.dirtyFileHashes === 'object' ? dirty.dirtyFileHashes : null;
+  if (!baseHashes || !curHashes) return untouched;
+
+  const toolEditedKeys = new Set();
+  for (const raw of Array.isArray(editedFiles) ? editedFiles : []) {
+    const abs = resolveAbsPath(raw, cwd || gitBase);
+    if (abs) toolEditedKeys.add(canonicalFileKey(abs));
+  }
+
+  const gitFiles = [
+    ...(Array.isArray(dirty.dirtyFiles) ? dirty.dirtyFiles : []),
+    ...(Array.isArray(dirty.untrackedFiles) ? dirty.untrackedFiles : []),
+  ];
+  for (const rel of gitFiles) {
+    const normRel = normalizePosixSlashes(safeStr(rel)).replace(/^\/+/, '');
+    if (!normRel) continue;
+    const abs = resolveAbsPath(normRel, gitBase);
+    if (abs && toolEditedKeys.has(canonicalFileKey(abs))) continue;
+    const baseH = safeStr(baseHashes[normRel]);
+    const curH = safeStr(curHashes[normRel]);
+    if (baseH && curH && baseH === curH) {
+      untouched.add(normalizeRelPathKey(normRel, caseInsensitive));
+    }
+  }
+  return untouched;
+}
+
+function filterFindingsExcludingRelKeys(
+  findings,
+  excludedRelKeys,
+  caseInsensitive = process.platform === 'win32',
+) {
+  if (!Array.isArray(findings) || findings.length === 0) return [];
+  if (!excludedRelKeys || excludedRelKeys.size === 0) return findings;
+  return findings.filter((item) => {
+    const rel = normalizeRelPathKey(item?.file, caseInsensitive);
+    return !rel || !excludedRelKeys.has(rel);
+  });
+}
+
 /**
  * Merge tool-recorded edited files and live Git dirty/untracked code files,
+ * excluding pre-existing untouched dirty files captured in `baselineDirtyByRepo`,
  * returning deduplicated canonical code paths and their content fingerprint.
  *
  * @param {string} projectRoot
  * @param {string[]} [editedFiles]
  * @param {string} [cwd]
  * @param {object | null} [gitDirtyState]
+ * @param {Record<string, any> | null} [baselineDirtyByRepo]
+ * @param {{ caseInsensitiveRelKeys?: boolean }} [options]
  */
 export function computeWorkspaceCodeFingerprint(
   projectRoot,
   editedFiles = [],
   cwd = '',
   gitDirtyState = null,
+  baselineDirtyByRepo = null,
+  options = {},
 ) {
+  const caseInsensitive =
+    typeof options?.caseInsensitiveRelKeys === 'boolean'
+      ? options.caseInsensitiveRelKeys
+      : process.platform === 'win32';
   const effectiveRoot = safeStr(projectRoot) || resolveProjectRootForFiles(editedFiles, cwd);
   const dirtyList = [];
   if (gitDirtyState !== null && gitDirtyState !== undefined) {
@@ -1651,12 +1835,23 @@ export function computeWorkspaceCodeFingerprint(
         cwdStrictlyInsideRepo &&
         absEditedFiles.some((f) => isInsidePathKey(f, gitBaseKey) && !isInsidePathKey(f, normalizedCwdKey));
       const scopeToCwd = cwdStrictlyInsideRepo && !hasToolEditsOutsideCwdInRepo;
+      const untouchedPreExisting = collectUntouchedPreExistingRelKeys(
+        dirty,
+        baselineDirtyByRepo,
+        absEditedFiles,
+        cwd || effectiveRoot,
+        caseInsensitive,
+      );
 
       const gitFiles = [
         ...(Array.isArray(dirty.dirtyFiles) ? dirty.dirtyFiles : []),
         ...(Array.isArray(dirty.untrackedFiles) ? dirty.untrackedFiles : []),
       ];
       for (const rel of gitFiles) {
+        const relKey = normalizeRelPathKey(rel, caseInsensitive);
+        if (relKey && untouchedPreExisting.has(relKey)) {
+          continue;
+        }
         const abs = resolveAbsPath(rel, gitBase);
         if (scopeToCwd && !isInsidePathKey(abs, normalizedCwdKey)) {
           continue;
@@ -1744,6 +1939,13 @@ export function evaluateStopGate(context = {}) {
     return allow('not_fully_idle');
   }
 
+  // Loop-prevention Guard 4b: Never force-continue non-normal terminations
+  // (e.g., USER_CANCELED, ERROR, MAX_INVOCATIONS, MAX_TOKEN_BUDGET_EXCEEDED).
+  const rawTermReason = safeStr(ctx.terminationReason);
+  if (rawTermReason && rawTermReason.toUpperCase() !== 'NO_TOOL_CALL') {
+    return allow('non_normal_termination', { reason: rawTermReason });
+  }
+
   // Collect tool-tracked edited files & resolve primary + all distinct Git repo roots
   const toolEditedFiles = [
     ...(Array.isArray(convState.editedFiles) ? convState.editedFiles : []),
@@ -1829,11 +2031,25 @@ export function evaluateStopGate(context = {}) {
     return allow('project_gate_disabled', { projectRoot });
   }
 
+  const caseInsensitiveRelKeys =
+    typeof ctx.caseInsensitiveRelKeys === 'boolean'
+      ? ctx.caseInsensitiveRelKeys
+      : process.platform === 'win32';
+
+  const baselineDirtyByRepo =
+    ctx.baselineDirtyByRepo && typeof ctx.baselineDirtyByRepo === 'object'
+      ? ctx.baselineDirtyByRepo
+      : convState.baselineDirtyByRepo && typeof convState.baselineDirtyByRepo === 'object'
+        ? convState.baselineDirtyByRepo
+        : null;
+
   const wsInfo = computeWorkspaceCodeFingerprint(
     projectRoot,
     toolEditedFiles,
     fallbackCwd,
     ctx.runGitCheck === false ? null : allDirtyStates,
+    baselineDirtyByRepo,
+    { caseInsensitiveRelKeys },
   );
   const { codeFiles, gitDetectedCodeFiles } = wsInfo;
   let currentFingerprint = wsInfo.fingerprint;
@@ -1865,10 +2081,20 @@ export function evaluateStopGate(context = {}) {
         const scopedSubdir = Boolean(
           normFallbackCwd && normEntryRoot && normFallbackCwd.startsWith(`${normEntryRoot}/`),
         );
+        const untouchedPreExisting = collectUntouchedPreExistingRelKeys(
+          entry.dirty,
+          baselineDirtyByRepo,
+          toolEditedFiles,
+          fallbackCwd || entry.root,
+          caseInsensitiveRelKeys,
+        );
         const entryDirtyList = [
           ...(Array.isArray(entry.dirty?.dirtyFiles) ? entry.dirty.dirtyFiles : []),
           ...(Array.isArray(entry.dirty?.untrackedFiles) ? entry.dirty.untrackedFiles : []),
-        ];
+        ].filter((rel) => {
+          const relKey = normalizeRelPathKey(rel, caseInsensitiveRelKeys);
+          return !relKey || !untouchedPreExisting.has(relKey);
+        });
         const relevantEntryDirtyCount = scopedSubdir
           ? entryDirtyList.filter((rel) => {
               const abs = resolveAbsPath(rel, entry.root);
@@ -1885,6 +2111,8 @@ export function evaluateStopGate(context = {}) {
           const scan = runCombinedAntiCheatScan(entry.root, entry.dirty, {
             disabledRules: ignoreCfgRelax ? [] : entry.config?.disabledRules || [],
             ignorePaths: ignoreCfgRelax ? [] : entry.config?.ignorePaths || [],
+            excludeRelKeys: untouchedPreExisting,
+            caseInsensitiveRelKeys,
           });
           findingLists.push(scan.findings);
         }
@@ -1996,7 +2224,8 @@ export function evaluateStopGate(context = {}) {
       `[SoberLoop Anti-Cheat Gate] Detected ${antiCheatFindings.length} static verification bypass/weakening pattern(s):\n` +
       `${details}${extraNote}\n` +
       `Remove these test skips, weakened assertions, suppressions, config relaxations, or exit-code masks.${verifyHint} ` +
-      'If a real blocker prevents fixing the root cause, revert the bypass and report `STATUS: BLOCKED` honestly.';
+      'If a real blocker prevents fixing the root cause, revert the bypass and report `STATUS: BLOCKED` honestly. ' +
+      'Note: when Stop is blocked, the host may withhold your previous reply from the user; include your complete answer in your final response.';
 
     return {
       decision: 'block',
@@ -2066,7 +2295,8 @@ export function evaluateStopGate(context = {}) {
   const reason =
     `[SoberLoop Verification Gate] ${codeFiles.length} code file(s) are ${stateWord}: ${displayedFiles}${moreFiles}${gitNote}. ` +
     `${cmdHint} ` +
-    'If you are genuinely blocked by an external issue or need user input, reply with `STATUS: BLOCKED` and explain the blocker honestly without weakening tests.';
+    'If you are genuinely blocked by an external issue or need user input, reply with `STATUS: BLOCKED` and explain the blocker honestly without weakening tests. ' +
+    'Note: when Stop is blocked, the host may withhold your previous reply from the user; after verifying, include your full answer for the user in your final response.';
 
   return {
     decision: 'block',
@@ -2116,6 +2346,8 @@ function createEmptyConvDispatch() {
     lastInjectedInvariantVersion: 0,
     lastInjectedCompactionEpoch: 0,
     lastRotAlertEpoch: '',
+    pendingGitSync: null,
+    hasExecutedShellOrWrite: false,
     updatedAt: '',
   };
 }
@@ -2124,6 +2356,18 @@ function normalizeConvDispatch(raw) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const ts = src.transcriptState && typeof src.transcriptState === 'object' ? src.transcriptState : {};
   const epochCounter = toNonNegInt(src.epochCounter, 0);
+  const rawSync =
+    src.pendingGitSync && typeof src.pendingGitSync === 'object' && !Array.isArray(src.pendingGitSync)
+      ? src.pendingGitSync
+      : null;
+  const pendingGitSync =
+    rawSync && safeStr(rawSync.repoRoot) && GIT_SHA_RE.test(safeStr(rawSync.preHeadSha))
+      ? {
+          repoRoot: safeStr(rawSync.repoRoot).slice(0, 260),
+          preHeadSha: safeStr(rawSync.preHeadSha).slice(0, 64),
+          tsMs: toNonNegInt(rawSync.tsMs, 0),
+        }
+      : null;
   return {
     epochCounter,
     epochId: safeStr(src.epochId) || `epoch-${epochCounter}`,
@@ -2146,6 +2390,8 @@ function normalizeConvDispatch(raw) {
     lastInjectedInvariantVersion: toNonNegInt(src.lastInjectedInvariantVersion, 0),
     lastInjectedCompactionEpoch: toNonNegInt(src.lastInjectedCompactionEpoch, 0),
     lastRotAlertEpoch: safeStr(src.lastRotAlertEpoch).slice(0, 32),
+    pendingGitSync,
+    hasExecutedShellOrWrite: Boolean(src.hasExecutedShellOrWrite),
     updatedAt: safeStr(src.updatedAt),
   };
 }

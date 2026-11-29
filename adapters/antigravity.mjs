@@ -2096,6 +2096,8 @@ export const antigravityAdapter = {
           ? Boolean(raw.fully_idle)
           : true;
 
+    const terminationReason = safeStr(raw.terminationReason || raw.termination_reason);
+
     const invocationKey =
       safeStr(raw.invocationKey) ||
       safeStr(raw.invocationId) ||
@@ -2131,6 +2133,7 @@ export const antigravityAdapter = {
       isSubagent,
       continuationActive,
       fullyIdle,
+      terminationReason,
       transcriptPath,
       invocationKey,
       isCompactionEvent,

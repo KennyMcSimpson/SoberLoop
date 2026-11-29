@@ -294,7 +294,11 @@ function buildProtectedTargets(dataDir, options = {}) {
 
   for (const normRoot of normRoots) {
     protectedRoots.push(normRoot);
-    protectedDirs.push(`${normRoot}/invariants`, `${normRoot}/pending-handoffs`);
+    protectedDirs.push(
+      `${normRoot}/invariants`,
+      `${normRoot}/pending-handoffs`,
+      `${normRoot}/sessions`,
+    );
     protectedFiles.push(
       `${normRoot}/runtime-state.json`,
       `${normRoot}/rot-probes-state.json`,

@@ -26,6 +26,7 @@ import {
   enqueueFeedback,
   getConversationRuntime,
   loadConfig,
+  loadRepoBaselineSnapshots,
   recordErrorOccurrence,
   recordFoldMetric,
   recordVerificationResult,
@@ -300,6 +301,7 @@ export function runFoldWrapper(argv, io = {}) {
   let outcome = null;
   try {
     const convState = convId ? getConversationRuntime(dataDir, convId) : null;
+    const baselineDirtyByRepo = convId ? loadRepoBaselineSnapshots(dataDir, convId) : null;
     const projectRoot = resolveProjectRootForFiles(convState?.editedFiles || [], cwd);
     const projectConfig = loadProjectGateConfig(projectRoot);
     const qidAlerts = [];
@@ -315,6 +317,9 @@ export function runFoldWrapper(argv, io = {}) {
       spawnError: execRes.spawnError,
       testSummary: folded.testSummary,
       projectRoot,
+      cwd,
+      editedFiles: convState?.editedFiles || [],
+      baselineDirtyByRepo,
       projectConfig,
       runAntiCheat: config.antiCheatEnabled !== false,
       antiCheatOptions: {
@@ -326,7 +331,13 @@ export function runFoldWrapper(argv, io = {}) {
     if (outcome.isVerification) {
       if (convId) {
         if (outcome.verified) {
-          const wsInfo = computeWorkspaceCodeFingerprint(projectRoot, convState?.editedFiles || [], cwd);
+          const wsInfo = computeWorkspaceCodeFingerprint(
+            projectRoot,
+            convState?.editedFiles || [],
+            cwd,
+            null,
+            baselineDirtyByRepo,
+          );
           recordVerificationResult(dataDir, convId, {
             passed: true,
             genuine: true,

@@ -840,6 +840,9 @@ export function recordCodeEditEvent(dataDir, conversationId, filePath, cwdOrOpti
     conv.editedFiles = normalizeEditedFiles([...conv.editedFiles, cleanFile]);
     conv.lastEditAt = stamp;
     conv.lastWriteSeq += 1;
+    // Clear prior Stop-nudge suppression only when genuine new code edits occur
+    conv.lastNudgedFingerprint = '';
+    conv.lastNudgeTier = 0;
 
     const cleanCwd = safeStr(opts.cwd);
     if (cleanCwd) {
@@ -864,41 +867,45 @@ export function recordCodeEditEvent(dataDir, conversationId, filePath, cwdOrOpti
 }
 
 /**
- * Anchor the baseline Git HEAD SHA for a repository on a conversation's first code edit.
- * Strictly idempotent: once a baseline SHA is recorded for a repository, subsequent calls
- * for the same repository never overwrite it.
+ * Anchor the baseline Git HEAD SHA for a repository on a conversation's first touch.
+ * Strictly idempotent by default (`force: false`); pass `{ force: true }` only when
+ * refreshing after a clean upstream Git sync/navigation command (`git pull`/`checkout`).
  *
  * @param {string} dataDir
  * @param {string} conversationId
  * @param {string} repoRoot
  * @param {string} headSha
+ * @param {{ force?: boolean }} [options]
  */
-export function recordRepoBaselineHead(dataDir, conversationId, repoRoot, headSha) {
+export function recordRepoBaselineHead(dataDir, conversationId, repoRoot, headSha, options = {}) {
   if (!dataDir || typeof dataDir !== 'string') return null;
   const convId = safeStr(conversationId);
   const repoKey = canonicalRepoKey(repoRoot);
   const cleanSha = safeStr(headSha);
+  const force = options?.force === true;
   if (!isSafeKey(convId) || !repoKey || !isSafeKey(repoKey) || !GIT_SHA_RE.test(cleanSha)) {
     return null;
   }
 
-  const existingPreview = getConversationRuntime(dataDir, convId);
-  if (
-    existingPreview?.baselineHeadByRepo &&
-    Object.prototype.hasOwnProperty.call(existingPreview.baselineHeadByRepo, repoKey) &&
-    existingPreview.baselineHeadByRepo[repoKey]
-  ) {
-    return {
-      repoKey,
-      headSha: existingPreview.baselineHeadByRepo[repoKey],
-      anchored: false,
-    };
+  if (!force) {
+    const existingPreview = getConversationRuntime(dataDir, convId);
+    if (
+      existingPreview?.baselineHeadByRepo &&
+      Object.prototype.hasOwnProperty.call(existingPreview.baselineHeadByRepo, repoKey) &&
+      existingPreview.baselineHeadByRepo[repoKey]
+    ) {
+      return {
+        repoKey,
+        headSha: existingPreview.baselineHeadByRepo[repoKey],
+        anchored: false,
+      };
+    }
   }
 
   return updateRuntimeState(dataDir, (state, stamp) => {
     const conv = state.conversations[convId] || normalizeConversationRuntime(convId, null);
     const map = normalizeBaselineHeadByRepo(conv.baselineHeadByRepo);
-    if (Object.prototype.hasOwnProperty.call(map, repoKey) && map[repoKey]) {
+    if (!force && Object.prototype.hasOwnProperty.call(map, repoKey) && map[repoKey]) {
       conv.baselineHeadByRepo = map;
       return {
         repoKey,
@@ -906,7 +913,7 @@ export function recordRepoBaselineHead(dataDir, conversationId, repoRoot, headSh
         anchored: false,
       };
     }
-    if (Object.keys(map).length >= MAX_BASELINE_HEADS_PER_CONV) {
+    if (!Object.prototype.hasOwnProperty.call(map, repoKey) && Object.keys(map).length >= MAX_BASELINE_HEADS_PER_CONV) {
       conv.baselineHeadByRepo = map;
       return {
         repoKey,
@@ -926,6 +933,132 @@ export function recordRepoBaselineHead(dataDir, conversationId, repoRoot, headSh
       anchored: true,
     };
   });
+}
+
+const MAX_BASELINE_SNAPSHOT_FILES = 500;
+
+function normalizeBaselineFileHashes(rawMap) {
+  const out = Object.create(null);
+  const src = toSafeMap(rawMap);
+  let count = 0;
+  for (const [rawRel, rawHash] of Object.entries(src)) {
+    if (count >= MAX_BASELINE_SNAPSHOT_FILES) break;
+    const rel = safeStr(rawRel).replace(/\\/g, '/').replace(/^\/+/, '');
+    const hash = safeStr(rawHash).slice(0, 32);
+    if (!rel || !hash || !isSafeKey(rel)) continue;
+    out[rel] = hash;
+    count += 1;
+  }
+  return out;
+}
+
+/**
+ * Record a bounded cold-shard snapshot of pre-existing Git dirty/untracked file hashes
+ * for a conversation so untouched pre-existing dirty files are never blamed on read-only chats.
+ * Stored in `<dataDir>/sessions/<safe-id>.json` to keep hot `runtime-state.json` strictly < 80 KB.
+ *
+ * @param {string} dataDir
+ * @param {string} conversationId
+ * @param {string} repoRoot
+ * @param {{ headSha?: string, dirtyFingerprint?: string, dirtyFileHashes?: Record<string, string> }} dirtyState
+ * @param {{ force?: boolean }} [options]
+ */
+export function recordRepoBaselineSnapshot(dataDir, conversationId, repoRoot, dirtyState = {}, options = {}) {
+  if (!dataDir || typeof dataDir !== 'string') return null;
+  const convId = safeStr(conversationId);
+  const repoKey = canonicalRepoKey(repoRoot);
+  const force = options?.force === true;
+  if (!isSafeKey(convId) || !repoKey || !isSafeKey(repoKey)) return null;
+
+  const paths = resolveShardPaths(dataDir, convId);
+  if (!paths) return null;
+
+  if (!force) {
+    const preview = loadSessionShard(dataDir, convId);
+    if (
+      preview?.baselineDirtyByRepo &&
+      typeof preview.baselineDirtyByRepo === 'object' &&
+      Object.prototype.hasOwnProperty.call(preview.baselineDirtyByRepo, repoKey)
+    ) {
+      return {
+        repoKey,
+        anchored: false,
+        snapshot: preview.baselineDirtyByRepo[repoKey],
+      };
+    }
+  }
+
+  ensureDir(paths.sessionsDir);
+  return withLock(paths.lockPath, () => {
+    const stamp = nowIso();
+    const existing = isNotSymlink(paths.shardPath) ? readJsonSafe(paths.shardPath, null) : null;
+    const baseShard = existing && typeof existing === 'object' && !Array.isArray(existing) ? existing : {};
+    const prevMap =
+      baseShard.baselineDirtyByRepo &&
+      typeof baseShard.baselineDirtyByRepo === 'object' &&
+      !Array.isArray(baseShard.baselineDirtyByRepo)
+        ? { ...baseShard.baselineDirtyByRepo }
+        : {};
+
+    if (!force && Object.prototype.hasOwnProperty.call(prevMap, repoKey)) {
+      return {
+        repoKey,
+        anchored: false,
+        snapshot: prevMap[repoKey],
+      };
+    }
+
+    const keys = Object.keys(prevMap);
+    if (!Object.prototype.hasOwnProperty.call(prevMap, repoKey) && keys.length >= MAX_BASELINE_HEADS_PER_CONV) {
+      return {
+        repoKey,
+        anchored: false,
+        snapshot: null,
+      };
+    }
+
+    const cleanHead = safeStr(dirtyState?.headSha);
+    const snapshot = {
+      headSha: GIT_SHA_RE.test(cleanHead) ? cleanHead : '',
+      dirtyFingerprint: safeStr(dirtyState?.dirtyFingerprint).slice(0, 64),
+      fileHashes: normalizeBaselineFileHashes(dirtyState?.dirtyFileHashes),
+      capturedAt: stamp,
+    };
+    prevMap[repoKey] = snapshot;
+
+    const payload = {
+      ...baseShard,
+      version: 1,
+      sessionId: convId,
+      baselineDirtyByRepo: prevMap,
+      createdAt: safeStr(baseShard.createdAt) || stamp,
+      updatedAt: stamp,
+    };
+
+    writeJsonAtomic(paths.shardPath, payload);
+    return {
+      repoKey,
+      anchored: true,
+      snapshot,
+    };
+  });
+}
+
+/**
+ * Load cold-shard pre-existing dirty snapshots for a conversation (read-only).
+ *
+ * @param {string} dataDir
+ * @param {string} conversationId
+ * @returns {Record<string, { headSha: string, dirtyFingerprint: string, fileHashes: Record<string, string>, capturedAt: string }> | null}
+ */
+export function loadRepoBaselineSnapshots(dataDir, conversationId) {
+  if (!dataDir || typeof dataDir !== 'string') return null;
+  const convId = safeStr(conversationId);
+  if (!isSafeKey(convId)) return null;
+  const shard = loadSessionShard(dataDir, convId);
+  const raw = shard?.baselineDirtyByRepo;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return raw;
 }
 
 export function recordVerificationResult(dataDir, conversationId, result = {}) {
@@ -955,6 +1088,7 @@ export function recordVerificationResult(dataDir, conversationId, result = {}) {
       conv.lastVerifiedAt = stamp;
       conv.lastVerifiedCategory = clampLine(res.category || '', 40);
       conv.lastValidTestSeq = Math.max(conv.lastValidTestSeq, conv.lastWriteSeq);
+      conv.lastNudgedFingerprint = '';
       conv.lastNudgeTier = 0;
       state.totals.totalVerifiedPasses += 1;
     } else {
@@ -1284,20 +1418,31 @@ export function saveSessionShard(dataDir, sessionId, shardData = {}) {
 
   return withLock(paths.lockPath, () => {
     const stamp = nowIso();
+    const existingDisk = isNotSymlink(paths.shardPath) ? readJsonSafe(paths.shardPath, null) : null;
     const rawObj = shardData && typeof shardData === 'object' && !Array.isArray(shardData) ? shardData : {};
     const redacted = redactDeep(rawObj);
 
-    const workspacePath = safeStr(redacted.workspacePath);
+    const workspacePath = safeStr(redacted.workspacePath || existingDisk?.workspacePath);
     const workspaceHash =
       safeStr(redacted.workspaceHash) || (workspacePath ? computeWorkspaceHash(workspacePath) : '');
 
+    // Preserve cold baselineDirtyByRepo atomically under lock unless explicitly supplied
+    const preservedBaseline =
+      !Object.prototype.hasOwnProperty.call(rawObj, 'baselineDirtyByRepo') &&
+      existingDisk?.baselineDirtyByRepo &&
+      typeof existingDisk.baselineDirtyByRepo === 'object' &&
+      !Array.isArray(existingDisk.baselineDirtyByRepo)
+        ? { baselineDirtyByRepo: existingDisk.baselineDirtyByRepo }
+        : {};
+
     const payload = {
+      ...preservedBaseline,
       ...redacted,
       version: 1,
       sessionId: cleanId,
       workspacePath,
       workspaceHash,
-      createdAt: safeStr(redacted.createdAt) || stamp,
+      createdAt: safeStr(redacted.createdAt || existingDisk?.createdAt) || stamp,
       updatedAt: stamp,
     };
 

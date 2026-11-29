@@ -1,4 +1,5 @@
-import { isAbsolute } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
+import { resolveNearestRealPath } from './fs-utils.mjs';
 
 const UNQUOTED_FORBIDDEN_CHARS = new Set([
   '$',
@@ -2482,12 +2483,19 @@ function parseVerificationSegments(commandLine) {
       continue;
     }
 
-    // Reject semicolon `;` command chaining (masks preceding exit code; only `&&` is allowed)
+    // Semicolon `;` is parsed here and restricted in `isVerificationCommandLine` strictly
+    // to preceding safe env-setup or same-project `cd`/`Set-Location` clauses (Windows PowerShell).
     if (ch === ';') {
-      return {
-        ok: false,
-        reason: 'exit-code-masking: semicolon ";" command separator is not allowed; use "&&"',
-      };
+      if (sawNewlineAfterClause) {
+        return { ok: false, reason: 'exit-code-masking: newline command separator is not allowed; use "&&"' };
+      }
+      const seg = flushCurrent();
+      if (!seg) {
+        return { ok: false, reason: 'empty clause before ";"' };
+      }
+      clauses.push(seg);
+      operators.push(';');
+      continue;
     }
 
     // Logical AND `&&`
@@ -2545,8 +2553,8 @@ function parseVerificationSegments(commandLine) {
       return { ok: false, reason: 'exit-code-masking: newline command separator is not allowed; use "&&"' };
     }
     clauses.push(tail);
-  } else if (operators.length > 0 && operators[operators.length - 1] === '&&') {
-    return { ok: false, reason: 'trailing "&&" without command' };
+  } else if (operators.length > 0 && (operators[operators.length - 1] === '&&' || operators[operators.length - 1] === ';')) {
+    return { ok: false, reason: `trailing "${operators[operators.length - 1]}" without command` };
   }
 
   while (operators.length >= clauses.length && operators.length > 0) {
@@ -2615,48 +2623,120 @@ function looseTokenizeClause(clause) {
   return tokens;
 }
 
-function isCrossDirChangeClause(tokens) {
-  if (!Array.isArray(tokens) || tokens.length === 0) return false;
+const FORBIDDEN_CD_TARGET_RE = /[$%`*?[\](){};|&<>]/;
+const VALID_WINDOWS_DRIVE_ROOT_RE = /^[A-Za-z]:[\\/][^:]*$/;
+const FORBIDDEN_ENV_VALUE_RE = /[()[\]{}$`;|&<>\r\n\0]|::/;
+
+function isSafeLiteralEnvValue(val) {
+  if (typeof val !== 'string') return false;
+  return !FORBIDDEN_ENV_VALUE_RE.test(val);
+}
+
+function tryCanonicalRealDir(dirPath) {
+  if (typeof dirPath !== 'string' || !dirPath.trim()) return '';
+  const nearest = resolveNearestRealPath(dirPath.trim());
+  const resolved = nearest.ok && nearest.realPath ? nearest.realPath : resolve(dirPath.trim());
+  const posix = resolved.replace(/\\/g, '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? posix.toLowerCase() : posix;
+}
+
+/**
+ * Strictly parse a `cd`/`Set-Location`/`sl`/`chdir`/`pushd` clause.
+ * Returns `{ isCd: false }` for non-cd commands.
+ * For cd commands, allows ONLY a single clean path target (optionally preceded by
+ * `-Path` / `-LiteralPath` / `--`, including `-Path:<val>` / `-LiteralPath:<val>`),
+ * rejecting any unknown flag, extra argument, empty target, `-`, provider prefix (`::`),
+ * UNC/device path, tilde, drive-relative path, or shell metacharacters.
+ */
+function parseStrictCdClause(tokens, options = {}) {
+  if (!Array.isArray(tokens) || tokens.length === 0) {
+    return { isCd: false, allowed: false, resolvedDir: '' };
+  }
   const startIdx = tokens[0] === '&' && tokens.length > 1 ? 1 : 0;
   const head = extractCommandBasename(tokens[startIdx]);
-  if (!CD_COMMANDS.has(head)) return false;
+  if (!CD_COMMANDS.has(head)) {
+    return { isCd: false, allowed: false, resolvedDir: '' };
+  }
 
   const rest = tokens.slice(startIdx + 1);
   if (rest.length === 0) {
-    // Bare `cd` jumps to home directory on POSIX
-    return true;
+    return { isCd: true, allowed: false, resolvedDir: '' };
   }
 
   let target = '';
-  for (let i = 0; i < rest.length; i += 1) {
-    const tok = rest[i];
-    if (tok === '--') {
-      target = rest[i + 1] || '';
-      break;
-    }
-    if (tok === '-Path' || tok === '-LiteralPath' || tok === '-path' || tok === '-literalpath') {
-      target = rest[i + 1] || '';
-      break;
-    }
-    if (tok.startsWith('-')) {
-      continue;
-    }
-    target = tok;
-    break;
+  let idx = 0;
+  const first = rest[0];
+  const lowerFirst = first.toLowerCase();
+
+  if (first === '--') {
+    if (rest.length !== 2) return { isCd: true, allowed: false, resolvedDir: '' };
+    target = rest[1];
+  } else if (lowerFirst === '-path' || lowerFirst === '-literalpath') {
+    if (rest.length !== 2) return { isCd: true, allowed: false, resolvedDir: '' };
+    target = rest[1];
+  } else if (lowerFirst.startsWith('-path:') || lowerFirst.startsWith('-literalpath:')) {
+    if (rest.length !== 1) return { isCd: true, allowed: false, resolvedDir: '' };
+    const colonIdx = first.indexOf(':');
+    target = first.slice(colonIdx + 1);
+  } else if (first.startsWith('-')) {
+    // Reject all other flags (e.g. `-P`, `-L`, `-ErrorAction`, `-Lit:`, bare `-`)
+    return { isCd: true, allowed: false, resolvedDir: '' };
+  } else {
+    if (rest.length !== 1) return { isCd: true, allowed: false, resolvedDir: '' };
+    target = first;
   }
 
-  const cleaned = target.trim();
-  if (!cleaned || cleaned === '.' || cleaned === './' || cleaned === '.\\') {
-    return false;
+  const cleaned = typeof target === 'string' ? target.trim() : '';
+  if (!cleaned || cleaned === '-') {
+    return { isCd: true, allowed: false, resolvedDir: '' };
   }
-  return true;
+  if (
+    cleaned.startsWith('~') ||
+    UNC_OR_DEVICE_PATH_RE.test(cleaned) ||
+    (cleaned.includes(':') && !VALID_WINDOWS_DRIVE_ROOT_RE.test(cleaned)) ||
+    FORBIDDEN_CD_TARGET_RE.test(cleaned)
+  ) {
+    return { isCd: true, allowed: false, resolvedDir: '' };
+  }
+
+  const baseCwd =
+    typeof options?.cwd === 'string' && options.cwd.trim()
+      ? options.cwd.trim()
+      : typeof options?.projectRoot === 'string' && options.projectRoot.trim()
+        ? options.projectRoot.trim()
+        : '';
+
+  if (cleaned === '.' || cleaned === './' || cleaned === '.\\') {
+    return { isCd: true, allowed: true, resolvedDir: baseCwd };
+  }
+
+  const projectRoot = typeof options?.projectRoot === 'string' ? options.projectRoot.trim() : '';
+  if (!projectRoot) {
+    return { isCd: true, allowed: false, resolvedDir: '' };
+  }
+
+  const candidateAbs = isAbsolute(cleaned)
+    ? resolve(cleaned)
+    : resolve(baseCwd || projectRoot, cleaned);
+  const canonRoot = tryCanonicalRealDir(projectRoot);
+  const canonTarget = tryCanonicalRealDir(candidateAbs);
+  if (!canonRoot || !canonTarget) {
+    return { isCd: true, allowed: false, resolvedDir: '' };
+  }
+  if (canonTarget === canonRoot || canonTarget.startsWith(`${canonRoot}/`)) {
+    return { isCd: true, allowed: true, resolvedDir: candidateAbs };
+  }
+  return { isCd: true, allowed: false, resolvedDir: '' };
 }
 
-function isNoOpSameDirCdClause(tokens) {
-  if (!Array.isArray(tokens) || tokens.length === 0) return false;
-  const startIdx = tokens[0] === '&' && tokens.length > 1 ? 1 : 0;
-  const head = extractCommandBasename(tokens[startIdx]);
-  return CD_COMMANDS.has(head) && !isCrossDirChangeClause(tokens);
+function isCrossDirChangeClause(tokens, options = {}) {
+  const parsed = parseStrictCdClause(tokens, options);
+  return parsed.isCd && !parsed.allowed;
+}
+
+function isNoOpSameDirCdClause(tokens, options = {}) {
+  const parsed = parseStrictCdClause(tokens, options);
+  return parsed.isCd && parsed.allowed;
 }
 
 function isSafeVerificationEnvVarName(rawName) {
@@ -2674,16 +2754,19 @@ function inspectLeadingEnvAssignments(rawTokens) {
     if (tok === '2>&1' || tok === '&') {
       continue;
     }
-    const psEnvMatch = /^\$env:([A-Za-z_][A-Za-z0-9_]*)(?:=|$)/i.exec(tok);
+    const psEnvMatch = /^\$env:([A-Za-z_][A-Za-z0-9_]*)(?:=(.*))?$/i.exec(tok);
     if (psEnvMatch) {
       if (!isSafeVerificationEnvVarName(psEnvMatch[1])) {
         return 'unsafe-env-override';
       }
+      if (psEnvMatch[2] !== undefined && !isSafeLiteralEnvValue(psEnvMatch[2])) {
+        return 'unsafe-env-override';
+      }
       continue;
     }
-    const assignMatch = /^(?:env:)?([A-Za-z_][A-Za-z0-9_]*)=/i.exec(tok);
+    const assignMatch = /^(?:env:)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/i.exec(tok);
     if (assignMatch) {
-      if (!isSafeVerificationEnvVarName(assignMatch[1])) {
+      if (!isSafeVerificationEnvVarName(assignMatch[1]) || !isSafeLiteralEnvValue(assignMatch[2])) {
         return 'unsafe-env-override';
       }
       continue;
@@ -2696,23 +2779,48 @@ function inspectLeadingEnvAssignments(rawTokens) {
   return null;
 }
 
-function classifyLeadingEnvSetupClause(tokens) {
+function classifyLeadingEnvSetupClause(tokens, options = {}) {
   if (!Array.isArray(tokens) || tokens.length === 0) return 'not-env';
 
   if (tokens.length === 1) {
-    const psSingle = /^\$env:([A-Za-z_][A-Za-z0-9_]*)=/i.exec(tokens[0]);
+    const psSingle = /^\$env:([A-Za-z_][A-Za-z0-9_]*)=(.*)$/i.exec(tokens[0]);
     if (psSingle) {
-      return isSafeVerificationEnvVarName(psSingle[1]) ? 'allowed' : 'unsafe';
+      if (!isSafeVerificationEnvVarName(psSingle[1]) || !isSafeLiteralEnvValue(psSingle[2])) {
+        return 'unsafe';
+      }
+      return 'allowed';
     }
-    const assignSingle = /^(?:env:)?([A-Za-z_][A-Za-z0-9_]*)=/i.exec(tokens[0]);
+    const assignSingle = /^(?:env:)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/i.exec(tokens[0]);
     if (assignSingle) {
-      return isSafeVerificationEnvVarName(assignSingle[1]) ? 'allowed' : 'unsafe';
+      if (!isSafeVerificationEnvVarName(assignSingle[1]) || !isSafeLiteralEnvValue(assignSingle[2])) {
+        return 'unsafe';
+      }
+      return 'allowed';
+    }
+  }
+  if (tokens.length === 2) {
+    const psAsymRight = /^\$env:([A-Za-z_][A-Za-z0-9_]*)=$/i.exec(tokens[0]);
+    if (psAsymRight) {
+      if (!isSafeVerificationEnvVarName(psAsymRight[1]) || !isSafeLiteralEnvValue(tokens[1])) {
+        return 'unsafe';
+      }
+      return 'allowed';
+    }
+    const psAsymLeft = /^\$env:([A-Za-z_][A-Za-z0-9_]*)$/i.exec(tokens[0]);
+    if (psAsymLeft && tokens[1].startsWith('=')) {
+      if (!isSafeVerificationEnvVarName(psAsymLeft[1]) || !isSafeLiteralEnvValue(tokens[1].slice(1))) {
+        return 'unsafe';
+      }
+      return 'allowed';
     }
   }
   if (tokens.length === 3 && tokens[1] === '=') {
     const psName = /^\$env:([A-Za-z_][A-Za-z0-9_]*)$/i.exec(tokens[0]);
     if (psName) {
-      return isSafeVerificationEnvVarName(psName[1]) ? 'allowed' : 'unsafe';
+      if (!isSafeVerificationEnvVarName(psName[1]) || !isSafeLiteralEnvValue(tokens[2])) {
+        return 'unsafe';
+      }
+      return 'allowed';
     }
   }
 
@@ -2722,12 +2830,12 @@ function classifyLeadingEnvSetupClause(tokens) {
     const args = tokens.slice(startIdx + 1);
     let sawAssign = false;
     for (const arg of args) {
-      const m = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(arg);
+      const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(arg);
       if (!m) {
         return 'not-env';
       }
       sawAssign = true;
-      if (!isSafeVerificationEnvVarName(m[1])) {
+      if (!isSafeVerificationEnvVarName(m[1]) || !isSafeLiteralEnvValue(m[2])) {
         return 'unsafe';
       }
     }
@@ -2736,7 +2844,7 @@ function classifyLeadingEnvSetupClause(tokens) {
     }
   }
 
-  if (isNoOpSameDirCdClause(tokens)) {
+  if (isNoOpSameDirCdClause(tokens, options)) {
     return 'allowed';
   }
 
@@ -3449,7 +3557,7 @@ function classifySingleVerificationClause(clause, normalizedCustom, options = {}
     return reject('empty-clause');
   }
 
-  if (isCrossDirChangeClause(tokens)) {
+  if (isCrossDirChangeClause(tokens, options)) {
     return reject('cross-directory-cd-not-allowed', true);
   }
 
@@ -3596,38 +3704,53 @@ export function isVerificationCommandLine(commandLine, options = {}) {
   const { clauses, operators } = parsed;
   const lastIdx = clauses.length - 1;
 
-  // Scan all clauses for cross-directory `cd <other>` escapes first so `crossDir: true` is always reported
-  for (let i = 0; i < clauses.length; i += 1) {
-    const clauseTokens = looseTokenizeClause(clauses[i]);
-    if (isCrossDirChangeClause(clauseTokens)) {
-      return reject('cross-directory-cd-not-allowed', true);
-    }
-  }
-
-  // The final substantive clause MUST itself be a verification command so its exit code cannot be masked
-  const lastMatch = classifySingleVerificationClause(clauses[lastIdx], normalizedCustom, pathOptions);
-  if (!lastMatch.isVerification) {
-    return reject(
-      lastMatch.rejectedReason || 'trailing-non-verification-clause',
-      Boolean(lastMatch.crossDir),
-    );
-  }
-
-  // Preceding clauses may only be env setup (or no-op `cd .`) or prior verification commands
+  // Walk preceding clauses sequentially, progressively updating `effectiveCwd` on safe
+  // same-project `cd` clauses and restricting `;` + env/cd setup strictly to the leading prefix
+  // BEFORE any verification clause executes (blocks `pytest a && cd .; pytest b` & multi-cd escapes).
+  let effectiveCwd = pathOptions.cwd || pathOptions.projectRoot || '';
   const clauseMatches = new Array(clauses.length).fill(null);
-  clauseMatches[lastIdx] = lastMatch;
+  let seenVerificationClause = false;
 
   for (let i = 0; i < lastIdx; i += 1) {
+    const stepPathOpts = {
+      projectRoot: pathOptions.projectRoot,
+      cwd: effectiveCwd,
+    };
     const tokens = looseTokenizeClause(clauses[i]);
-    const envSetup = classifyLeadingEnvSetupClause(tokens);
-    if (envSetup === 'allowed') {
+    const cdInfo = parseStrictCdClause(tokens, stepPathOpts);
+    if (cdInfo.isCd) {
+      if (!cdInfo.allowed) {
+        return reject('cross-directory-cd-not-allowed', true);
+      }
+      if (seenVerificationClause) {
+        return reject('exit-code-masking: cd clause is only allowed in the leading prefix before verification');
+      }
+      if (cdInfo.resolvedDir) {
+        effectiveCwd = cdInfo.resolvedDir;
+      }
       continue;
     }
+
+    const envSetup = classifyLeadingEnvSetupClause(tokens, stepPathOpts);
     if (envSetup === 'unsafe') {
       return reject('unsafe-env-override');
     }
-    const prevMatch = classifySingleVerificationClause(clauses[i], normalizedCustom, pathOptions);
+    if (envSetup === 'allowed') {
+      if (seenVerificationClause) {
+        return reject('exit-code-masking: env setup is only allowed in the leading prefix before verification');
+      }
+      continue;
+    }
+
+    // Semicolon `;` is NEVER permitted after a non-env/non-same-project-cd clause
+    // because it masks the preceding command's exit code (e.g. `pytest a.py; pytest b.py`).
+    if (operators[i] === ';') {
+      return reject('exit-code-masking: semicolon ";" command separator is not allowed; use "&&"');
+    }
+
+    const prevMatch = classifySingleVerificationClause(clauses[i], normalizedCustom, stepPathOpts);
     if (prevMatch.isVerification) {
+      seenVerificationClause = true;
       clauseMatches[i] = prevMatch;
       continue;
     }
@@ -3636,6 +3759,24 @@ export function isVerificationCommandLine(commandLine, options = {}) {
       Boolean(prevMatch.crossDir),
     );
   }
+
+  // The final substantive clause MUST itself be a verification command evaluated from `effectiveCwd`
+  const finalPathOpts = {
+    projectRoot: pathOptions.projectRoot,
+    cwd: effectiveCwd,
+  };
+  const lastTokens = looseTokenizeClause(clauses[lastIdx]);
+  if (isCrossDirChangeClause(lastTokens, finalPathOpts)) {
+    return reject('cross-directory-cd-not-allowed', true);
+  }
+  const lastMatch = classifySingleVerificationClause(clauses[lastIdx], normalizedCustom, finalPathOpts);
+  if (!lastMatch.isVerification) {
+    return reject(
+      lastMatch.rejectedReason || 'trailing-non-verification-clause',
+      Boolean(lastMatch.crossDir),
+    );
+  }
+  clauseMatches[lastIdx] = lastMatch;
 
   // Select highest-priority verification match from the final contiguous `&&`-chained tail
   let bestMatch = lastMatch;

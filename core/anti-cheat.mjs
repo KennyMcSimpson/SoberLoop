@@ -18,12 +18,12 @@ const TEST_DIR_RE = /(?:^|\/)(?:__tests__|tests?|specs?)\//i;
 const TEST_FILE_RE =
   /(?:\.(?:test|spec|e2e|integration)\.[cm]?[jt]sx?$|(?:^|\/)(?:test|tests|spec)(?:[-_][^/]+)?\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]+\.py$|(?:^|\/)tests?\.py$|_test\.(?:py|go|rs|rb)$|(?:^|\/)conftest\.py$|_spec\.rb$|(?:Test|Tests|Spec|IT)\.(?:java|kt|cs)$)/i;
 
-const LOCKED_CONFIG_BASENAME_RE =
-  /^(?:\.soberloop\.json|\.quietgate\.json|tsconfig(?:\.[^/]+)?\.json|jsconfig\.json|strict-config\.json|\.eslintrc(?:\.[^/]+)?|eslint\.config\.[cm]?[jt]s|pyproject\.toml|\.?mypy\.ini|setup\.cfg|\.?ruff\.toml|pytest\.ini|tox\.ini|\.flake8|\.?pylintrc|biome\.jsonc?|vitest\.config\.[cm]?[jt]s|jest\.config\.[cm]?[jt]s|clippy\.toml|\.clippy\.toml|\.golangci\.ya?ml)$/i;
+export const LOCKED_CONFIG_BASENAME_RE =
+  /^(?:\.soberloop\.json|\.quietgate\.json|tsconfig(?:\.[^/]+)?\.json|jsconfig(?:\.[^/]+)?\.json|strict-config\.json|\.eslintrc(?:\.[^/]+)?|eslint\.config\.[cm]?[jt]s|pyproject\.toml|\.?mypy\.ini|setup\.cfg|\.?ruff\.toml|pytest\.ini|tox\.ini|\.flake8|\.?pylintrc|biome\.jsonc?|vitest\.config\.[cm]?[jt]s|jest\.config\.[cm]?[jt]s|clippy\.toml|\.clippy\.toml|\.golangci\.ya?ml)$/i;
 
 const GATE_CONFIG_BASENAME_RE = /^\.(?:soberloop|quietgate)\.json$/i;
 
-const SHELL_OR_CI_PATH_RE =
+export const SHELL_OR_CI_PATH_RE =
   /(?:^|\/)(?:package\.json|makefile|justfile|dockerfile|jenkinsfile|taskfile\.ya?ml|\.gitlab-ci\.ya?ml|scripts\/[^/]+|ci\/[^/]+|\.github\/workflows\/[^/]+\.ya?ml)$|\.(?:sh|bash|zsh|ps1|bat|cmd)$/i;
 
 const DOC_EXTENSION_RE = /\.(?:md|markdown|txt|rst|adoc|svg|html|css)$/i;

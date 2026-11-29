@@ -29,6 +29,7 @@ import { computeWorkspaceHash } from '../core/canonical-ir.mjs';
 import { resolveDirectExecutable } from '../core/exec-runner.mjs';
 import {
   canonicalFileKey,
+  canonicalRealKey,
   computeShortHash,
   isNotSymlink,
   isSafeKey,
@@ -40,7 +41,10 @@ import {
   safeStat,
   truncateText,
 } from '../core/fs-utils.mjs';
-import { getWorkspaceDirtyStateSync } from '../core/git-anchor.mjs';
+import {
+  getWorkspaceDirtyStateSync,
+  isHeadAtRemoteTrackingRefSync,
+} from '../core/git-anchor.mjs';
 import { consumePendingHandoffForSession } from '../core/handoff-compiler.mjs';
 import {
   addHumanInvariant,
@@ -57,11 +61,13 @@ import {
   enqueueFeedback,
   getConversationRuntime,
   loadConfig,
+  loadRepoBaselineSnapshots,
   loadSessionShard,
   peekPendingHandoff,
   recordCodeEditEvent,
   recordErrorOccurrence,
   recordRepoBaselineHead,
+  recordRepoBaselineSnapshot,
   recordStopDecision,
   recordVerificationResult,
   saveSessionShard,
@@ -122,6 +128,61 @@ const READONLY_SHELL_VIEW_HEADS = new Set([
 ]);
 
 const GIT_READONLY_SUBCOMMANDS = new Set(['diff', 'status', 'show', 'log']);
+const GIT_INSPECT_SUBCOMMANDS = new Set([
+  'diff',
+  'status',
+  'show',
+  'log',
+  'rev-parse',
+  'branch',
+  'tag',
+  'remote',
+  'ls-files',
+  'describe',
+]);
+const SHELL_READONLY_INSPECT_HEADS = new Set([
+  'cat',
+  'head',
+  'tail',
+  'type',
+  'get-content',
+  'more',
+  'less',
+  'ls',
+  'dir',
+  'get-childitem',
+  'pwd',
+  'get-location',
+  'rg',
+  'grep',
+  'which',
+  'where',
+]);
+const GIT_SYNC_SUBCOMMANDS = new Set([
+  'pull',
+  'checkout',
+  'switch',
+]);
+const GIT_SYNC_FORBIDDEN_FLAGS = new Set([
+  '-c',
+  '--config',
+  '--config-env',
+  '--exec-path',
+  '--git-dir',
+  '--work-tree',
+  '--upload-pack',
+  '--receive-pack',
+  '--exec',
+  '-x',
+  '-b',
+  '-B',
+  '--orphan',
+  '-f',
+  '--force',
+  '--detach',
+]);
+const LOCAL_PULL_SOURCE_RE = /^(?:\.|\/|\\|~|file:|[A-Za-z]:)/i;
+const CD_SYNC_HEADS = new Set(['cd', 'set-location', 'sl', 'chdir', 'pushd']);
 const GIT_SAFE_GLOBAL_FLAGS = new Set(['-p', '--no-pager', '--no-optional-locks', '--no-advice']);
 const SHELL_WRITE_OR_MUTATE_FLAGS = new Set([
   '-i',
@@ -272,7 +333,10 @@ function collectToolPathCandidates(norm) {
 
 function isWriteToolInvocation(norm) {
   const lowerTool = safeStr(norm.toolName).toLowerCase();
-  if (WRITE_TOOL_NAMES.has(lowerTool)) return true;
+  if (lowerTool) {
+    if (READ_ONLY_TOOL_NAMES.has(lowerTool)) return false;
+    return WRITE_TOOL_NAMES.has(lowerTool);
+  }
   if (norm.filePath && !norm.commandLine) return true;
   return false;
 }
@@ -417,14 +481,19 @@ function isReadOnlyRepoConfigShellCommand(commandLine) {
   return false;
 }
 
+function normalizedRealRepoKey(p) {
+  const real = canonicalRealKey(p);
+  return (real || canonicalFileKey(p)).replace(/\\/g, '/').replace(/\/+$/, '');
+}
+
 function hasRepoBaselineAnchored(convState, absFile) {
   const map = convState?.baselineHeadByRepo;
   if (!map || typeof map !== 'object') return false;
-  const fileKey = canonicalFileKey(absFile).replace(/\\/g, '/');
+  const fileKey = normalizedRealRepoKey(absFile);
   if (!fileKey) return false;
   for (const rawRepoKey of Object.keys(map)) {
     if (!map[rawRepoKey]) continue;
-    const repoKey = String(rawRepoKey).replace(/\\/g, '/').replace(/\/+$/, '');
+    const repoKey = normalizedRealRepoKey(rawRepoKey);
     if (!repoKey) continue;
     if (fileKey === repoKey || fileKey.startsWith(`${repoKey}/`)) {
       return true;
@@ -433,17 +502,448 @@ function hasRepoBaselineAnchored(convState, absFile) {
   return false;
 }
 
-function ensureRepoBaselineAnchored(dataDir, convId, targetPath) {
-  if (!convId || !targetPath || !isSafeKey(convId)) return;
+function hasRepoSnapshotAnchored(snapshots, absFile) {
+  if (!snapshots || typeof snapshots !== 'object') return false;
+  const fileKey = normalizedRealRepoKey(absFile);
+  if (!fileKey) return false;
+  for (const rawRepoKey of Object.keys(snapshots)) {
+    if (!snapshots[rawRepoKey]) continue;
+    const repoKey = normalizedRealRepoKey(rawRepoKey);
+    if (!repoKey) continue;
+    if (fileKey === repoKey || fileKey.startsWith(`${repoKey}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function markHasExecutedShellOrWrite(dataDir, convId) {
+  if (!convId || !isSafeKey(convId)) return;
   try {
-    const existingConv = getConversationRuntime(dataDir, convId);
-    if (hasRepoBaselineAnchored(existingConv, targetPath)) return;
+    const prev = loadDispatchState(dataDir).conversations[convId];
+    if (prev?.hasExecutedShellOrWrite === true) return;
+    updateDispatchState(dataDir, (state, stamp, makeEmpty) => {
+      const entry = state.conversations[convId] || makeEmpty();
+      entry.hasExecutedShellOrWrite = true;
+      entry.updatedAt = stamp;
+      state.conversations[convId] = entry;
+    });
+  } catch {
+    // Best-effort mutation tracking
+  }
+}
+
+function isStrictlyReadOnlyInspectCommand(commandLine) {
+  const raw = safeStr(commandLine);
+  if (!raw) return false;
+  const tokenized = tokenizeSingleCommand(raw);
+  if (!tokenized.ok || !Array.isArray(tokenized.tokens) || tokenized.tokens.length === 0) {
+    return false;
+  }
+  const tokens = tokenized.tokens;
+  const headBase = (String(tokens[0] ?? '').replace(/\\/g, '/').split('/').pop() || '')
+    .toLowerCase()
+    .replace(/\.(?:exe|cmd|bat)$/, '');
+  if (headBase === 'git') {
+    let idx = 1;
+    while (idx < tokens.length && tokens[idx].startsWith('-')) {
+      const tok = tokens[idx];
+      // Check uppercase `-C` directory flag BEFORE lowercase `-c` config override
+      if (tok === '-C' && idx + 1 < tokens.length) {
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith('-C') && tok.length > 2) {
+        idx += 1;
+        continue;
+      }
+      const rawFlagName = tok.split('=')[0];
+      const lowerFlag = rawFlagName.toLowerCase();
+      if (rawFlagName === '-c' || rawFlagName.startsWith('-c')) return false;
+      if (!GIT_SAFE_GLOBAL_FLAGS.has(lowerFlag)) return false;
+      idx += 1;
+    }
+    if (idx >= tokens.length) return false;
+    const sub = String(tokens[idx] ?? '').toLowerCase();
+    if (!GIT_INSPECT_SUBCOMMANDS.has(sub)) return false;
+    // Block write/mutate flags (e.g. `git diff --output=...`, `--ext-diff`, `-o`) on all git inspect commands
+    for (let j = idx + 1; j < tokens.length; j += 1) {
+      const arg = tokens[j];
+      if (!arg.startsWith('-')) continue;
+      const rawFlag = arg.split('=')[0];
+      const low = rawFlag.toLowerCase();
+      if (SHELL_WRITE_OR_MUTATE_FLAGS.has(low) || rawFlag === '-c' || rawFlag.startsWith('-c')) {
+        return false;
+      }
+      if (!rawFlag.startsWith('--') && /^-[A-Za-z]{2,}$/.test(rawFlag)) {
+        const letters = rawFlag.slice(1).toLowerCase();
+        if (letters.includes('o') || letters.includes('w') || letters.includes('i')) {
+          return false;
+        }
+      }
+    }
+    // Block mutating subcommand flags on `git branch` / `git tag` / `git remote`
+    if (sub === 'branch' || sub === 'tag' || sub === 'remote') {
+      for (let j = idx + 1; j < tokens.length; j += 1) {
+        const arg = tokens[j];
+        if (!arg.startsWith('-')) return false;
+        const low = arg.split('=')[0].toLowerCase();
+        if (
+          low === '-d' ||
+          low === '-D' ||
+          low === '--delete' ||
+          low === '-m' ||
+          low === '-M' ||
+          low === '--move' ||
+          low === '-c' ||
+          low === '-C' ||
+          low === '--copy' ||
+          low === '-f' ||
+          low === '--force'
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  if (SHELL_READONLY_INSPECT_HEADS.has(headBase)) {
+    for (let i = 1; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (!tok.startsWith('-')) continue;
+      const flag = tok.split('=')[0].toLowerCase();
+      if (SHELL_WRITE_OR_MUTATE_FLAGS.has(flag)) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function ensureRepoBaselineAnchored(dataDir, convId, targetPath, options = {}) {
+  if (!convId || !targetPath || !isSafeKey(convId)) return;
+  const force = options?.force === true;
+  try {
+    if (!force) {
+      const existingConv = getConversationRuntime(dataDir, convId);
+      const existingSnaps = loadRepoBaselineSnapshots(dataDir, convId);
+      if (
+        hasRepoBaselineAnchored(existingConv, targetPath) &&
+        hasRepoSnapshotAnchored(existingSnaps, targetPath)
+      ) {
+        return;
+      }
+    }
     const dirty = getWorkspaceDirtyStateSync(targetPath);
-    if (dirty?.isGitRepo && dirty.repoRoot && dirty.headSha) {
-      recordRepoBaselineHead(dataDir, convId, dirty.repoRoot, dirty.headSha);
+    if (dirty?.isGitRepo && dirty.repoRoot) {
+      if (dirty.headSha) {
+        recordRepoBaselineHead(dataDir, convId, dirty.repoRoot, dirty.headSha, { force });
+      }
+      const alreadyMutated =
+        !force && Boolean(loadDispatchState(dataDir).conversations[convId]?.hasExecutedShellOrWrite);
+      const snapshotPayload = alreadyMutated
+        ? { headSha: dirty.headSha, dirtyFingerprint: '', dirtyFileHashes: {} }
+        : dirty;
+      recordRepoBaselineSnapshot(dataDir, convId, dirty.repoRoot, snapshotPayload, { force });
     }
   } catch {
-    // Best-effort baseline HEAD anchoring
+    // Best-effort baseline HEAD & dirty-file snapshot anchoring
+  }
+}
+
+function parseSingleGitSyncClause(clause, baseCwd) {
+  const tokenized = tokenizeSingleCommand(safeStr(clause));
+  if (!tokenized.ok || !Array.isArray(tokenized.tokens) || tokenized.tokens.length < 2) {
+    return null;
+  }
+  const tokens = tokenized.tokens;
+  const headBase = (String(tokens[0] ?? '').replace(/\\/g, '/').split('/').pop() || '')
+    .toLowerCase()
+    .replace(/\.(?:exe|cmd|bat)$/, '');
+  if (headBase !== 'git') return null;
+
+  let targetDir = baseCwd || process.cwd();
+  let idx = 1;
+  while (idx < tokens.length && tokens[idx].startsWith('-')) {
+    const tok = tokens[idx];
+    // Handle uppercase `-C <dir>` / `-C<dir>` BEFORE checking lowercase `-c` config overrides
+    if (tok === '-C' && idx + 1 < tokens.length) {
+      const dirArg = safeStr(tokens[idx + 1]);
+      if (!dirArg || /[$%`~]/.test(dirArg)) return null;
+      targetDir = isAbsolute(dirArg) ? resolve(dirArg) : resolve(targetDir, dirArg);
+      idx += 2;
+      continue;
+    }
+    if (tok.startsWith('-C') && tok.length > 2) {
+      const dirArg = safeStr(tok.slice(2));
+      if (!dirArg || /[$%`~]/.test(dirArg)) return null;
+      targetDir = isAbsolute(dirArg) ? resolve(dirArg) : resolve(targetDir, dirArg);
+      idx += 1;
+      continue;
+    }
+    const eqIdx = tok.indexOf('=');
+    const rawFlag = eqIdx === -1 ? tok : tok.slice(0, eqIdx);
+    const flagName = rawFlag.toLowerCase();
+    if (
+      GIT_SYNC_FORBIDDEN_FLAGS.has(flagName) ||
+      rawFlag === '-c' ||
+      rawFlag.startsWith('-c') ||
+      flagName.startsWith('-x')
+    ) {
+      return null;
+    }
+    if (GIT_SAFE_GLOBAL_FLAGS.has(flagName)) {
+      idx += 1;
+      continue;
+    }
+    return null;
+  }
+
+  if (idx >= tokens.length) return null;
+  const sub = String(tokens[idx] ?? '').toLowerCase();
+  if (!GIT_SYNC_SUBCOMMANDS.has(sub)) return null;
+
+  const positionalArgs = [];
+  for (let j = idx + 1; j < tokens.length; j += 1) {
+    const tok = tokens[j];
+    if (!tok.startsWith('-')) {
+      positionalArgs.push(tok);
+      continue;
+    }
+    const eqIdx = tok.indexOf('=');
+    const flagName = (eqIdx === -1 ? tok : tok.slice(0, eqIdx)).toLowerCase();
+    if (
+      GIT_SYNC_FORBIDDEN_FLAGS.has(flagName) ||
+      GIT_SYNC_FORBIDDEN_FLAGS.has(tok) ||
+      flagName.startsWith('-c') ||
+      flagName.startsWith('-x') ||
+      flagName.startsWith('-b')
+    ) {
+      return null;
+    }
+  }
+
+  // Reject local-path / `.` pull sources (e.g. `git pull . evil`)
+  if (sub === 'pull' && positionalArgs.length > 0 && LOCAL_PULL_SOURCE_RE.test(positionalArgs[0])) {
+    return null;
+  }
+
+  return targetDir || baseCwd || '';
+}
+
+function splitStrictTwoClauseSync(raw) {
+  if (!raw || /[|<>$`()\r\n]/.test(raw) || raw.includes('||')) return null;
+  let quote = '';
+  let splitIdx = -1;
+  let splitLen = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < raw.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === ';' || (ch === '&' && raw[i + 1] === '&')) {
+      if (splitIdx !== -1) return null; // Reject 3+ clauses
+      splitIdx = i;
+      splitLen = ch === ';' ? 1 : 2;
+      if (splitLen === 2) i += 1;
+    } else if (ch === '&') {
+      return null;
+    }
+  }
+  if (quote) return null;
+  if (splitIdx === -1) return [raw.trim()];
+  const first = raw.slice(0, splitIdx).trim();
+  const second = raw.slice(splitIdx + splitLen).trim();
+  if (!first || !second) return null;
+  return [first, second];
+}
+
+/**
+ * Identify strictly clean Git upstream sync/navigation commands (`git pull`, `fetch`,
+ * `checkout`, `switch`, `merge`, `rebase`, `clone`, optionally preceded ONLY by a single
+ * `cd`/`Set-Location <dir>`) so pulling upstream commits refreshes the repo baseline
+ * without ever letting compound write+sync commands launder edits.
+ */
+function extractGitSyncTargetDir(commandLine, baseCwd) {
+  const raw = safeStr(commandLine);
+  if (!raw) return '';
+  const direct = parseSingleGitSyncClause(raw, baseCwd);
+  if (direct !== null) return direct;
+
+  const clauses = splitStrictTwoClauseSync(raw);
+  if (!clauses || clauses.length !== 2) return '';
+
+  const cdTok = tokenizeSingleCommand(clauses[0]);
+  if (!cdTok.ok || !Array.isArray(cdTok.tokens) || cdTok.tokens.length < 2) return '';
+  const cdHead = (String(cdTok.tokens[0] ?? '').replace(/\\/g, '/').split('/').pop() || '')
+    .toLowerCase()
+    .replace(/\.(?:exe|cmd|bat)$/, '');
+  if (!CD_SYNC_HEADS.has(cdHead)) return '';
+
+  let cdTarget = '';
+  for (let i = 1; i < cdTok.tokens.length; i += 1) {
+    const t = cdTok.tokens[i];
+    if (t === '--' || t === '-Path' || t === '-LiteralPath' || t === '-path' || t === '-literalpath') {
+      cdTarget = safeStr(cdTok.tokens[i + 1]);
+      break;
+    }
+    if (t.startsWith('-')) continue;
+    cdTarget = safeStr(t);
+    break;
+  }
+  if (!cdTarget || /[$%`~]/.test(cdTarget)) return '';
+  const nextCwd = isAbsolute(cdTarget) ? resolve(cdTarget) : resolve(baseCwd || process.cwd(), cdTarget);
+  const synced = parseSingleGitSyncClause(clauses[1], nextCwd);
+  return synced !== null ? synced : '';
+}
+
+function shasEqual(a, b) {
+  const sa = safeStr(a).toLowerCase();
+  const sb = safeStr(b).toLowerCase();
+  if (!sa || !sb) return false;
+  if (sa === sb) return true;
+  return sa.length >= 7 && sb.length >= 7 && (sa.startsWith(sb) || sb.startsWith(sa));
+}
+
+function clearPendingCleanGitSync(dataDir, convId) {
+  if (!convId || !isSafeKey(convId)) return;
+  try {
+    const prev = loadDispatchState(dataDir).conversations[convId]?.pendingGitSync;
+    if (!prev) return;
+    updateDispatchState(dataDir, (state, stamp, makeEmpty) => {
+      const entry = state.conversations[convId] || makeEmpty();
+      entry.pendingGitSync = null;
+      entry.updatedAt = stamp;
+      state.conversations[convId] = entry;
+    });
+  } catch {
+    // Best-effort clear
+  }
+}
+
+function hasSessionIntroducedDirtyInRepo(dirty, convState, baselineSnaps, baseCwd) {
+  if (!dirty?.isGitRepo || !dirty.repoRoot) return false;
+  const repoKey = normalizedRealRepoKey(dirty.repoRoot);
+  const editedFiles = Array.isArray(convState?.editedFiles) ? convState.editedFiles : [];
+  for (const f of editedFiles) {
+    const abs = isAbsolute(f) ? resolve(f) : resolve(baseCwd || dirty.repoRoot, f);
+    const fk = normalizedRealRepoKey(abs);
+    if (fk === repoKey || fk.startsWith(`${repoKey}/`)) {
+      return true;
+    }
+  }
+  const snap =
+    baselineSnaps && typeof baselineSnaps === 'object'
+      ? Object.entries(baselineSnaps).find(([k]) => normalizedRealRepoKey(k) === repoKey)?.[1] || null
+      : null;
+  const baseHashes = snap?.fileHashes && typeof snap.fileHashes === 'object' ? snap.fileHashes : {};
+  const curHashes = dirty.dirtyFileHashes && typeof dirty.dirtyFileHashes === 'object' ? dirty.dirtyFileHashes : {};
+  const allGitFiles = [
+    ...(Array.isArray(dirty.dirtyFiles) ? dirty.dirtyFiles : []),
+    ...(Array.isArray(dirty.untrackedFiles) ? dirty.untrackedFiles : []),
+  ];
+  for (const rel of allGitFiles) {
+    const normRel = String(rel ?? '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!normRel) continue;
+    const bh = safeStr(baseHashes[normRel]);
+    const ch = safeStr(curHashes[normRel]);
+    if (!bh || !ch || bh !== ch) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function recordPendingCleanGitSync(dataDir, convId, syncDir) {
+  if (!convId || !syncDir || !isSafeKey(convId)) return;
+  try {
+    // Always invalidate any stale prior token before deciding whether to arm a new one
+    clearPendingCleanGitSync(dataDir, convId);
+    // Once a session has executed any mutating shell command or write tool, never allow
+    // baseline HEAD refreshes (blocks `git update-ref` / `git remote add fake .` laundering).
+    if (loadDispatchState(dataDir).conversations[convId]?.hasExecutedShellOrWrite === true) {
+      return;
+    }
+    ensureRepoBaselineAnchored(dataDir, convId, syncDir);
+    const dirty = getWorkspaceDirtyStateSync(syncDir);
+    if (!dirty?.isGitRepo || !dirty.repoRoot || !dirty.headSha) return;
+
+    const convState = getConversationRuntime(dataDir, convId);
+    const baselineSnaps = loadRepoBaselineSnapshots(dataDir, convId);
+    const repoKey = normalizedRealRepoKey(dirty.repoRoot);
+
+    // Refuse to arm baseline refresh if the session already committed locally or modified files
+    const baseHead = Object.entries(convState?.baselineHeadByRepo || {}).find(
+      ([k]) => normalizedRealRepoKey(k) === repoKey,
+    )?.[1];
+    if (!baseHead || !shasEqual(baseHead, dirty.headSha)) return;
+    if (hasSessionIntroducedDirtyInRepo(dirty, convState, baselineSnaps, syncDir)) return;
+
+    updateDispatchState(dataDir, (state, stamp, makeEmpty) => {
+      const entry = state.conversations[convId] || makeEmpty();
+      entry.pendingGitSync = {
+        repoRoot: dirty.repoRoot,
+        preHeadSha: dirty.headSha,
+        tsMs: Date.now(),
+      };
+      entry.updatedAt = stamp;
+      state.conversations[convId] = entry;
+    });
+  } catch {
+    // Best-effort clean sync pre-check
+  }
+}
+
+function finalizePendingCleanGitSync(dataDir, convId, syncDir, failedCmd) {
+  if (!convId || !isSafeKey(convId)) return;
+  try {
+    const convDisp = loadDispatchState(dataDir).conversations[convId] || null;
+    const prev = convDisp?.pendingGitSync || null;
+    if (!prev) return;
+
+    clearPendingCleanGitSync(dataDir, convId);
+
+    if (failedCmd || !syncDir) return;
+    if (convDisp?.hasExecutedShellOrWrite === true) return;
+    // Reject stale tokens (> 10 minutes old)
+    if (prev.tsMs > 0 && Date.now() - prev.tsMs > 10 * 60 * 1000) return;
+
+    const postDirty = getWorkspaceDirtyStateSync(syncDir);
+    if (!postDirty?.isGitRepo || !postDirty.repoRoot || !postDirty.headSha) return;
+
+    const prevKey = normalizedRealRepoKey(prev.repoRoot);
+    const postKey = normalizedRealRepoKey(postDirty.repoRoot);
+    if (!prevKey || prevKey !== postKey) return;
+    if (shasEqual(prev.preHeadSha, postDirty.headSha)) return;
+
+    const convState = getConversationRuntime(dataDir, convId);
+    const baseHead = Object.entries(convState?.baselineHeadByRepo || {}).find(
+      ([k]) => normalizedRealRepoKey(k) === postKey,
+    )?.[1];
+    if (!baseHead || !shasEqual(baseHead, prev.preHeadSha)) return;
+
+    // Require HEAD to point at a real remote-tracking ref (`refs/remotes/*`) so local
+    // cheat-branch commits can NEVER launder `baselineHeadByRepo`, and refuse if the
+    // session edited files in this repo or introduced new dirty files during sync.
+    if (!isHeadAtRemoteTrackingRefSync(postDirty.repoRoot)) return;
+    const baselineSnaps = loadRepoBaselineSnapshots(dataDir, convId);
+    if (hasSessionIntroducedDirtyInRepo(postDirty, convState, baselineSnaps, postDirty.repoRoot)) {
+      return;
+    }
+
+    // Advance ONLY `baselineHeadByRepo` to the remote-tracked HEAD (never fold
+    // post-sync untracked/dirty files into `baselineDirtyByRepo`).
+    recordRepoBaselineHead(dataDir, convId, postDirty.repoRoot, postDirty.headSha, { force: true });
+  } catch {
+    // Best-effort sync refresh
   }
 }
 
@@ -495,8 +995,30 @@ function handlePreTool(adapter, norm, config, dataDir) {
   // 2. Subagents never undergo command-folding rewrites (prevents hot-state pollution)
   if (norm.isSubagent) return {};
 
-  if (norm.conversationId && baseCwd) {
-    ensureRepoBaselineAnchored(dataDir, safeStr(norm.conversationId), baseCwd);
+  const convId = safeStr(norm.conversationId);
+  if (convId && baseCwd) {
+    ensureRepoBaselineAnchored(dataDir, convId, baseCwd);
+  }
+  if (convId && norm.commandLine) {
+    const syncDir = extractGitSyncTargetDir(norm.commandLine, baseCwd);
+    if (syncDir) {
+      recordPendingCleanGitSync(dataDir, convId, syncDir);
+    } else if (
+      !isStrictlyReadOnlyInspectCommand(norm.commandLine) &&
+      !evaluateCommandAllowlist(norm.commandLine).allowed
+    ) {
+      // Mark mutation upfront in PreToolUse to eliminate parallel-tool TOCTOU windows
+      markHasExecutedShellOrWrite(dataDir, convId);
+    }
+  }
+  if (convId && isWriteToolInvocation(norm) && norm.filePath) {
+    const absTarget = isAbsolute(norm.filePath)
+      ? resolve(norm.filePath)
+      : baseCwd
+        ? resolve(baseCwd, norm.filePath)
+        : resolve(norm.filePath);
+    ensureRepoBaselineAnchored(dataDir, convId, absTarget);
+    markHasExecutedShellOrWrite(dataDir, convId);
   }
 
   // 3. Command folding rewrite (strictly gated by host capability, allowlist, & direct-exec preflight)
@@ -554,6 +1076,9 @@ function handlePostTool(adapter, norm, config, dataDir) {
         ? resolve(baseCwd, norm.filePath)
         : resolve(norm.filePath);
 
+    if (convId) {
+      markHasExecutedShellOrWrite(dataDir, convId);
+    }
     if (convId && isCodeFilePath(absFile)) {
       recordCodeEditEvent(dataDir, convId, absFile, {
         cwd: baseCwd,
@@ -615,6 +1140,7 @@ function handlePostTool(adapter, norm, config, dataDir) {
     }
 
     const convState = convId ? getConversationRuntime(dataDir, convId) : null;
+    const baselineDirtyByRepo = convId ? loadRepoBaselineSnapshots(dataDir, convId) : null;
     const projectRoot = resolveProjectRootForFiles(convState?.editedFiles || [], baseCwd);
     const projectConfig = loadProjectGateConfig(projectRoot);
 
@@ -624,6 +1150,9 @@ function handlePostTool(adapter, norm, config, dataDir) {
       hasExplicitError: norm.hasExplicitError,
       outputText: norm.toolResultText,
       projectRoot,
+      cwd: baseCwd,
+      editedFiles: convState?.editedFiles || [],
+      baselineDirtyByRepo,
       projectConfig,
       runAntiCheat: config.antiCheatEnabled !== false,
       antiCheatOptions: {
@@ -638,6 +1167,8 @@ function handlePostTool(adapter, norm, config, dataDir) {
           projectRoot,
           convState?.editedFiles || [],
           baseCwd,
+          null,
+          baselineDirtyByRepo,
         );
         recordVerificationResult(dataDir, convId, {
           passed: true,
@@ -677,6 +1208,17 @@ function handlePostTool(adapter, norm, config, dataDir) {
     }
 
     const failedCmd = norm.hasExplicitError || (norm.exitCode !== null && norm.exitCode !== 0);
+    if (convId) {
+      const syncTargetDir = extractGitSyncTargetDir(norm.commandLine, baseCwd);
+      if (syncTargetDir) {
+        finalizePendingCleanGitSync(dataDir, convId, syncTargetDir, failedCmd);
+      } else {
+        clearPendingCleanGitSync(dataDir, convId);
+        if (!isStrictlyReadOnlyInspectCommand(norm.commandLine) && !outcome.isVerification) {
+          markHasExecutedShellOrWrite(dataDir, convId);
+        }
+      }
+    }
     if (failedCmd && convId && config.loopGuardEnabled !== false) {
       const errText =
         safeStr(norm.toolResultText) || `Command failed with exit code ${norm.exitCode ?? 1}`;
@@ -933,26 +1475,9 @@ function handlePreInvocation(adapter, norm, config, dataDir) {
         if (latestContextTokens > 0) {
           c.contextWatermark = Math.max(c.contextWatermark || 0, latestContextTokens);
         }
-        if (isGenuineNewHumanTurn) {
-          c.lastNudgedFingerprint = '';
-          c.lastNudgeTier = 0;
-        }
         c.updatedAt = stamp;
         rt.conversations[convId] = c;
       });
-    } else if (isGenuineNewHumanTurn) {
-      // Clear previous epoch nudge fingerprint on genuine new human turn
-      const existingRt = getConversationRuntime(dataDir, convId);
-      if (existingRt && existingRt.lastNudgedFingerprint) {
-        updateRuntimeState(dataDir, (rt, stamp) => {
-          const c = rt.conversations[convId];
-          if (c) {
-            c.lastNudgedFingerprint = '';
-            c.lastNudgeTier = 0;
-            c.updatedAt = stamp;
-          }
-        });
-      }
     }
   }
 
@@ -1327,11 +1852,12 @@ function syncColdSessionShard(adapter, norm, convState, verdict, lastAssistantTe
   if (!convId || !isSafeKey(convId)) return;
 
   const existing = loadSessionShard(dataDir, convId) || {};
+  const { baselineDirtyByRepo: _omitBaseline, ...restExisting } = existing;
   const workspacePath = safeStr(verdict.projectRoot || norm.workspacePath || norm.cwd || convState?.cwd || existing.workspacePath);
   const existingTurns = Array.isArray(existing.turns) ? existing.turns : [];
 
   saveSessionShard(dataDir, convId, {
-    ...existing,
+    ...restExisting,
     host: adapter.id,
     workspacePath,
     workspaceHash: workspacePath ? computeWorkspaceHash(workspacePath) : safeStr(existing.workspaceHash),
@@ -1358,6 +1884,7 @@ function handleStop(adapter, norm, config, dataDir) {
 
   const convId = safeStr(norm.conversationId);
   const convState = convId ? getConversationRuntime(dataDir, convId) : null;
+  const baselineDirtyByRepo = convId ? loadRepoBaselineSnapshots(dataDir, convId) : null;
   const dispatchState = loadDispatchState(dataDir);
   const convDispatch = (convId && dispatchState.conversations[convId]) || null;
   const lastAssistantText = extractLastAssistantText(norm);
@@ -1366,11 +1893,13 @@ function handleStop(adapter, norm, config, dataDir) {
   const verdict = evaluateStopGate({
     config,
     convState,
+    baselineDirtyByRepo,
     cwd: norm.cwd,
     workspacePath: norm.workspacePath,
     isSubagent: norm.isSubagent,
     continuationActive: norm.continuationActive,
     fullyIdle: norm.fullyIdle,
+    terminationReason: norm.terminationReason,
     lastAssistantText,
     epochId: convDispatch?.epochId || 'epoch-0',
     stopBlocksInEpoch: convDispatch?.stopBlocksInEpoch || 0,

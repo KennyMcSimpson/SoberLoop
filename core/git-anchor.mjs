@@ -56,6 +56,7 @@ function makeEmptyDirtyState() {
     branch: '',
     dirtyFiles: [],
     untrackedFiles: [],
+    dirtyFileHashes: Object.create(null),
     dirtyFingerprint: '',
   };
 }
@@ -642,8 +643,63 @@ function parsePorcelainZ(rawStdout) {
   return entries;
 }
 
-function computeDirtyFingerprint(repoRoot, headSha, entries) {
-  if (!entries || entries.length === 0) return '';
+function collectStagedBlobOidsSync(repoRoot, stagedPaths = [], timeoutMs = 4000) {
+  const oids = Object.create(null);
+  const paths = Array.isArray(stagedPaths)
+    ? stagedPaths.filter((p) => typeof p === 'string' && p.length > 0).slice(0, MAX_FINGERPRINT_FILES)
+    : [];
+  if (paths.length === 0) return oids;
+  const res = execGitSafeSync(repoRoot, ['ls-files', '--stage', '-z', '--', ...paths], timeoutMs);
+  if (!res.ok || !res.stdout) return oids;
+  const records = res.stdout.split('\0');
+  for (const rec of records) {
+    if (!rec) continue;
+    const tabIdx = rec.indexOf('\t');
+    if (tabIdx === -1) continue;
+    const meta = rec.slice(0, tabIdx).trim().split(/\s+/);
+    const filePath = rec.slice(tabIdx + 1).replace(/\\/g, '/');
+    if (!filePath || meta.length < 3) continue;
+    const oid = meta[1];
+    const stage = meta[2];
+    if (!oid) continue;
+    // Concatenate multiple conflict stages deterministically if unmerged
+    oids[filePath] = oids[filePath] ? `${oids[filePath]}:${stage}=${oid}` : `${stage}=${oid}`;
+  }
+  return oids;
+}
+
+/**
+ * Verify whether `HEAD` in a Git repository currently points to at least one
+ * configured remote-tracking ref (`refs/remotes/*`). Used to ensure only real
+ * upstream syncs can refresh `baselineHeadByRepo` and never local-branch cheats.
+ *
+ * @param {string} cwd
+ * @param {{ timeoutMs?: number }} [options]
+ * @returns {boolean}
+ */
+export function isHeadAtRemoteTrackingRefSync(cwd, { timeoutMs = 3000 } = {}) {
+  const dir = resolveDirectoryCwd(cwd);
+  if (!dir) return false;
+  const repoRoot = getGitRepoRootSync(dir, { timeoutMs });
+  if (!repoRoot) return false;
+  const res = execGitSafeSync(
+    repoRoot,
+    ['for-each-ref', '--points-at', 'HEAD', '--format=%(refname)', 'refs/remotes'],
+    timeoutMs,
+  );
+  if (!res.ok || !res.stdout) return false;
+  const refs = res.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('refs/remotes/'));
+  return refs.length > 0;
+}
+
+function computeDirtyFingerprintAndFileHashes(repoRoot, headSha, entries, stagedOids = null) {
+  const dirtyFileHashes = Object.create(null);
+  if (!entries || entries.length === 0) {
+    return { dirtyFingerprint: '', dirtyFileHashes };
+  }
 
   const sorted = [...entries]
     .sort((a, b) => a.path.localeCompare(b.path))
@@ -654,15 +710,25 @@ function computeDirtyFingerprint(repoRoot, headSha, entries) {
 
   let hashedContentBytes = 0;
   for (const item of sorted) {
-    hash.update(`${item.xy}|${item.path}|`, 'utf8');
+    const fileHash = createHash('sha256');
+    const isStaged = item.xy && item.xy[0] !== ' ' && item.xy[0] !== '?';
+    const stagedTag = isStaged && stagedOids && stagedOids[item.path] ? `idx:${stagedOids[item.path]}|` : '';
+    const prefix = `${item.xy}|${stagedTag}${item.path}|`;
+    hash.update(prefix, 'utf8');
+    fileHash.update(prefix, 'utf8');
     const absFile = join(repoRoot, item.path);
     const st = safeStat(absFile);
     if (!st) {
       hash.update('missing\n', 'utf8');
+      fileHash.update('missing\n', 'utf8');
+      dirtyFileHashes[item.path] = fileHash.digest('hex').slice(0, 12);
       continue;
     }
     if (!st.isFile()) {
-      hash.update(`dir:${Math.trunc(st.mtimeMs)}\n`, 'utf8');
+      const dirSig = `dir:${Math.trunc(st.mtimeMs)}\n`;
+      hash.update(dirSig, 'utf8');
+      fileHash.update(dirSig, 'utf8');
+      dirtyFileHashes[item.path] = fileHash.digest('hex').slice(0, 12);
       continue;
     }
     if (
@@ -672,18 +738,29 @@ function computeDirtyFingerprint(repoRoot, headSha, entries) {
       try {
         const content = readFileSync(absFile);
         hashedContentBytes += content.length;
-        hash.update(`blob:${content.length}:`, 'utf8');
+        const header = `blob:${content.length}:`;
+        hash.update(header, 'utf8');
         hash.update(content);
         hash.update('\n', 'utf8');
+        fileHash.update(header, 'utf8');
+        fileHash.update(content);
+        fileHash.update('\n', 'utf8');
+        dirtyFileHashes[item.path] = fileHash.digest('hex').slice(0, 12);
         continue;
       } catch {
         // Fallback to stat fingerprint below if file is unreadable
       }
     }
-    hash.update(`stat:${st.size}:${Math.trunc(st.mtimeMs)}\n`, 'utf8');
+    const statSig = `stat:${st.size}:${Math.trunc(st.mtimeMs)}\n`;
+    hash.update(statSig, 'utf8');
+    fileHash.update(statSig, 'utf8');
+    dirtyFileHashes[item.path] = fileHash.digest('hex').slice(0, 12);
   }
 
-  return hash.digest('hex').slice(0, 16);
+  return {
+    dirtyFingerprint: hash.digest('hex').slice(0, 16),
+    dirtyFileHashes,
+  };
 }
 
 /**
@@ -692,7 +769,7 @@ function computeDirtyFingerprint(repoRoot, headSha, entries) {
  *
  * @param {string} cwd
  * @param {{ timeoutMs?: number }} [options]
- * @returns {{ isGitRepo: boolean, repoRoot: string, headSha: string, branch: string, dirtyFiles: string[], untrackedFiles: string[], dirtyFingerprint: string }}
+ * @returns {{ isGitRepo: boolean, repoRoot: string, headSha: string, branch: string, dirtyFiles: string[], untrackedFiles: string[], dirtyFileHashes: Record<string, string>, dirtyFingerprint: string }}
  */
 export function getWorkspaceDirtyStateSync(cwd, { timeoutMs = 4000 } = {}) {
   const dir = resolveDirectoryCwd(cwd);
@@ -731,6 +808,7 @@ export function getWorkspaceDirtyStateSync(cwd, { timeoutMs = 4000 } = {}) {
       branch,
       dirtyFiles: [],
       untrackedFiles: [],
+      dirtyFileHashes: Object.create(null),
       dirtyFingerprint: '',
     };
   }
@@ -746,7 +824,18 @@ export function getWorkspaceDirtyStateSync(cwd, { timeoutMs = 4000 } = {}) {
     }
   }
 
-  const dirtyFingerprint = computeDirtyFingerprint(repoRoot, headSha, parsed);
+  const stagedPaths = parsed
+    .filter((item) => item.xy && item.xy[0] !== ' ' && item.xy[0] !== '?')
+    .map((item) => item.path);
+  const stagedOids =
+    stagedPaths.length > 0 ? collectStagedBlobOidsSync(repoRoot, stagedPaths, effectiveTimeout) : null;
+
+  const { dirtyFingerprint, dirtyFileHashes } = computeDirtyFingerprintAndFileHashes(
+    repoRoot,
+    headSha,
+    parsed,
+    stagedOids,
+  );
 
   return {
     isGitRepo: true,
@@ -755,6 +844,7 @@ export function getWorkspaceDirtyStateSync(cwd, { timeoutMs = 4000 } = {}) {
     branch,
     dirtyFiles,
     untrackedFiles,
+    dirtyFileHashes,
     dirtyFingerprint,
   };
 }
@@ -803,28 +893,42 @@ export function getChangedFilesDiffSync(cwd, paths = [], maxBytesOrOpts = DEFAUL
     pathspecTail = ['--', ...safePaths];
   }
 
-  // Single git call against HEAD covers both staged and unstaged changes relative to HEAD.
+  // Compare both working tree vs HEAD AND staged index vs HEAD (`--cached`) so a cheat
+  // staged in the index behind restored working-tree bytes (`MM`) can never hide from scanning.
   const headDiffRes = execGitSafeSync(
     execDir,
     ['diff', 'HEAD', '--no-ext-diff', '--no-textconv', '--unified=1', ...pathspecTail],
     timeoutMs,
     maxExecBuffer,
   );
+  const stagedRes = execGitSafeSync(
+    execDir,
+    ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--unified=1', ...pathspecTail],
+    timeoutMs,
+    maxExecBuffer,
+  );
 
   if (headDiffRes.ok) {
-    return trimToMaxUtf8Bytes(headDiffRes.stdout.trimEnd(), byteLimit);
+    const workDiff = headDiffRes.stdout.trimEnd();
+    const stagedDiff = stagedRes.ok ? stagedRes.stdout.trimEnd() : '';
+    if (!stagedDiff || stagedDiff === workDiff) {
+      return trimToMaxUtf8Bytes(workDiff, byteLimit);
+    }
+    if (!workDiff) {
+      return trimToMaxUtf8Bytes(stagedDiff, byteLimit);
+    }
+    const combined = `${workDiff}\n${stagedDiff}`;
+    if (Buffer.byteLength(combined, 'utf8') <= byteLimit) {
+      return combined;
+    }
+    const halfLimit = Math.max(1024, Math.floor(byteLimit / 2));
+    return `${trimToMaxUtf8Bytes(workDiff, halfLimit)}\n${trimToMaxUtf8Bytes(stagedDiff, byteLimit - halfLimit)}`;
   }
 
   // Fallback for unborn HEAD (initial repository with no commits yet).
   const unstagedRes = execGitSafeSync(
     execDir,
     ['diff', '--no-ext-diff', '--no-textconv', '--unified=1', ...pathspecTail],
-    timeoutMs,
-    maxExecBuffer,
-  );
-  const stagedRes = execGitSafeSync(
-    execDir,
-    ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--unified=1', ...pathspecTail],
     timeoutMs,
     maxExecBuffer,
   );
