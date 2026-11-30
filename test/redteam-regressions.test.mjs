@@ -3557,6 +3557,12 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
     fs.writeFileSync(path.join(braceSub, 'test_s.py'), 'def test_s():\n    assert 1 == 1\n', 'utf8');
     runGit(braceSub, ['add', '.']);
     runGit(braceSub, ['commit', '-m', 'chore: init']);
+    const braceSubTilde = path.join(braceParent, 'RUNNER~1', 'subrepo');
+    fs.mkdirSync(braceSubTilde, { recursive: true });
+    runGit(braceSubTilde, ['init', '-b', 'main']);
+    fs.writeFileSync(path.join(braceSubTilde, 'test_t.py'), 'def test_t():\n    assert 1 == 1\n', 'utf8');
+    runGit(braceSubTilde, ['add', '.']);
+    runGit(braceSubTilde, ['commit', '-m', 'chore: init']);
 
     const bypassCmds = [
       { label: 'work-tree-empty', cwd: bypassRepo, cmd: `git --work-tree="${emptyWorkTree}" commit -m "hide"`, targetRepo: bypassRepo },
@@ -3568,6 +3574,8 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
       { label: 'git-lowercase-p', cwd: bypassRepo, cmd: 'git -p log -n 1', targetRepo: bypassRepo },
       { label: 'ssh-proxycommand', cwd: bypassRepo, cmd: 'ssh -o ProxyCommand="git commit -am hide" fakehost', targetRepo: bypassRepo },
       { label: 'brace-group', cwd: braceParent, cmd: `{ cd "${braceSub}"; git commit -m "hide"; }`, targetRepo: braceSub },
+      { label: 'brace-group-win83', cwd: braceParent, cmd: `{ cd "${braceSubTilde}"; git commit -m "hide"; }`, targetRepo: braceSubTilde },
+      { label: 'leading-tilde-fail-closed', cwd: bypassRepo, cmd: 'cd ~/nonexistent-tilde-home; git commit -m "hide"', targetRepo: bypassRepo },
       { label: 'obf-backslash', cwd: bypassRepo, cmd: 'g\\it commit -m hide', targetRepo: bypassRepo },
       { label: 'obf-dquote', cwd: bypassRepo, cmd: 'g"i"t commit -m hide', targetRepo: bypassRepo },
       { label: 'obf-backtick', cwd: bypassRepo, cmd: 'g`it commit -m hide', targetRepo: bypassRepo },
@@ -3606,6 +3614,14 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
     runGit(fpNested, ['add', '.']);
     runGit(fpNested, ['commit', '-m', 'init']);
 
+    // Simulate Windows 8.3 short-path / literal mid-path tilde segment (e.g. RUNNER~1) on all OSes
+    const fpTildeNested = path.join(fpMono, 'RUNNER~1', 'nested');
+    fs.mkdirSync(fpTildeNested, { recursive: true });
+    runGit(fpTildeNested, ['init', '-b', 'main']);
+    fs.writeFileSync(path.join(fpTildeNested, 'notes.md'), 'v1\n', 'utf8');
+    runGit(fpTildeNested, ['add', '.']);
+    runGit(fpTildeNested, ['commit', '-m', 'init']);
+
     const benignCmds = [
       'git status 2>&1',
       'git log -n 5 2>$null',
@@ -3615,10 +3631,12 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
       'echo "git status"',
       `git -C "${fpNested}" commit -m "cost $5"`,
       `git -C "${fpNested}" commit -m "fix \\"quote\\""`,
-      `Set-Location "${fpNested}\\"; git commit -m "docs"`,
+      `Set-Location "${fpNested}${path.sep}"; git commit -m "docs"`,
+      `Set-Location "${fpTildeNested}${path.sep}"; git commit -m "docs"`,
+      `git -C "${fpTildeNested}" commit -m "docs"`,
       '{ git status; } >/dev/null',
     ];
-    const fpMonoNorm = fs.realpathSync(fpMono).replace(/\\/g, '/').toLowerCase();
+    const fpMonoNorm = fs.realpathSync.native(fpMono).replace(/\\/g, '/').toLowerCase();
     for (let i = 0; i < benignCmds.length; i += 1) {
       const cmd = benignCmds[i];
       const fData = makeTempDir(`soberloop-r2-fp-${i}-`);

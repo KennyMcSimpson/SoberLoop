@@ -878,6 +878,11 @@ function tokenizeClauseTolerant(clause) {
   };
 }
 
+function hasUnsafeShellPathExpansion(str) {
+  if (!str) return true;
+  return /[$%`]/.test(str) || str.startsWith('~');
+}
+
 function extractSafeDirTargetFromTokens(tokens, startIdx = 1) {
   let target = '';
   for (let i = startIdx; i < tokens.length; i += 1) {
@@ -891,7 +896,7 @@ function extractSafeDirTargetFromTokens(tokens, startIdx = 1) {
     target = safeStr(t);
     break;
   }
-  if (!target || /[$%`~]/.test(target) || /^[A-Za-z]{2,}:/.test(target)) return '';
+  if (hasUnsafeShellPathExpansion(target) || /^[A-Za-z]{2,}:/.test(target)) return '';
   return target;
 }
 
@@ -905,7 +910,7 @@ function extractEmbeddedDirHints(text, runningCwd) {
   while ((m = re.exec(text)) !== null) {
     const flag = safeStr(m[1]);
     const rawDir = safeStr(m[2] || m[3] || m[4]);
-    if (!rawDir || /[$%`~]/.test(rawDir) || /^[A-Za-z]{2,}:/.test(rawDir)) continue;
+    if (hasUnsafeShellPathExpansion(rawDir) || /^[A-Za-z]{2,}:/.test(rawDir)) continue;
     const resolved = isAbsolute(rawDir) ? resolve(rawDir) : resolve(runningCwd, rawDir);
     dirs.push(resolved);
     if (flag === '-C' || flag.toLowerCase() === '--git-dir' || flag.toUpperCase() === 'GIT_DIR') {
@@ -1056,7 +1061,7 @@ function extractGitHistoryMutationRepoRoots(commandLine, baseCwd) {
       for (const envItem of parsed.envAssignments) {
         const k = envItem.key.toUpperCase();
         const v = safeStr(envItem.value);
-        if (!v || /[$%`~]/.test(v)) continue;
+        if (hasUnsafeShellPathExpansion(v)) continue;
         if (k === 'GIT_DIR') {
           envGitDirs.push(isAbsolute(v) ? resolve(v) : resolve(runningCwd, v));
         } else if (k === 'GIT_WORK_TREE') {
@@ -1115,7 +1120,7 @@ function extractGitHistoryMutationRepoRoots(commandLine, baseCwd) {
           const tok = tokens[idx];
           if (tok === '-C' && idx + 1 < tokens.length) {
             const dirArg = safeStr(tokens[idx + 1]);
-            if (dirArg && !/[$%`~]/.test(dirArg)) {
+            if (!hasUnsafeShellPathExpansion(dirArg)) {
               gitTargetDir = isAbsolute(dirArg) ? resolve(dirArg) : resolve(gitTargetDir, dirArg);
             }
             idx += 2;
@@ -1123,7 +1128,7 @@ function extractGitHistoryMutationRepoRoots(commandLine, baseCwd) {
           }
           if (tok.startsWith('-C') && tok.length > 2) {
             const dirArg = safeStr(tok.slice(2));
-            if (dirArg && !/[$%`~]/.test(dirArg)) {
+            if (!hasUnsafeShellPathExpansion(dirArg)) {
               gitTargetDir = isAbsolute(dirArg) ? resolve(dirArg) : resolve(gitTargetDir, dirArg);
             }
             idx += 1;
@@ -1131,7 +1136,7 @@ function extractGitHistoryMutationRepoRoots(commandLine, baseCwd) {
           }
           if (tok === '--git-dir' && idx + 1 < tokens.length) {
             const dirArg = safeStr(tokens[idx + 1]);
-            if (dirArg && !/[$%`~]/.test(dirArg)) {
+            if (!hasUnsafeShellPathExpansion(dirArg)) {
               explicitGitDirs.push(isAbsolute(dirArg) ? resolve(dirArg) : resolve(gitTargetDir, dirArg));
             }
             idx += 2;
@@ -1139,7 +1144,7 @@ function extractGitHistoryMutationRepoRoots(commandLine, baseCwd) {
           }
           if (tok.startsWith('--git-dir=')) {
             const dirArg = safeStr(tok.slice(10));
-            if (dirArg && !/[$%`~]/.test(dirArg)) {
+            if (!hasUnsafeShellPathExpansion(dirArg)) {
               explicitGitDirs.push(isAbsolute(dirArg) ? resolve(dirArg) : resolve(gitTargetDir, dirArg));
             }
             idx += 1;
@@ -1147,7 +1152,7 @@ function extractGitHistoryMutationRepoRoots(commandLine, baseCwd) {
           }
           if (tok === '--work-tree' && idx + 1 < tokens.length) {
             const dirArg = safeStr(tokens[idx + 1]);
-            if (dirArg && !/[$%`~]/.test(dirArg)) {
+            if (!hasUnsafeShellPathExpansion(dirArg)) {
               explicitWorkTrees.push(isAbsolute(dirArg) ? resolve(dirArg) : resolve(gitTargetDir, dirArg));
             }
             idx += 2;
@@ -1155,7 +1160,7 @@ function extractGitHistoryMutationRepoRoots(commandLine, baseCwd) {
           }
           if (tok.startsWith('--work-tree=')) {
             const dirArg = safeStr(tok.slice(12));
-            if (dirArg && !/[$%`~]/.test(dirArg)) {
+            if (!hasUnsafeShellPathExpansion(dirArg)) {
               explicitWorkTrees.push(isAbsolute(dirArg) ? resolve(dirArg) : resolve(gitTargetDir, dirArg));
             }
             idx += 1;
@@ -1363,14 +1368,14 @@ function parseSingleGitSyncClause(clause, baseCwd) {
     // Handle uppercase `-C <dir>` / `-C<dir>` BEFORE checking lowercase `-c` config overrides
     if (tok === '-C' && idx + 1 < tokens.length) {
       const dirArg = safeStr(tokens[idx + 1]);
-      if (!dirArg || /[$%`~]/.test(dirArg)) return null;
+      if (hasUnsafeShellPathExpansion(dirArg)) return null;
       targetDir = isAbsolute(dirArg) ? resolve(dirArg) : resolve(targetDir, dirArg);
       idx += 2;
       continue;
     }
     if (tok.startsWith('-C') && tok.length > 2) {
       const dirArg = safeStr(tok.slice(2));
-      if (!dirArg || /[$%`~]/.test(dirArg)) return null;
+      if (hasUnsafeShellPathExpansion(dirArg)) return null;
       targetDir = isAbsolute(dirArg) ? resolve(dirArg) : resolve(targetDir, dirArg);
       idx += 1;
       continue;
@@ -1428,20 +1433,28 @@ function parseSingleGitSyncClause(clause, baseCwd) {
 function splitStrictTwoClauseSync(raw) {
   if (!raw || /[|<>$`()\r\n]/.test(raw) || raw.includes('||')) return null;
   let quote = '';
+  let quoteOpenIdx = -1;
   let splitIdx = -1;
   let splitLen = 0;
   for (let i = 0; i < raw.length; i += 1) {
     const ch = raw[i];
     if (quote) {
       if (ch === '\\' && quote === '"' && i + 1 < raw.length) {
+        if (raw[i + 1] === '"' && isWindowsTrailingSlashBeforeQuote(raw, quoteOpenIdx, i)) {
+          continue;
+        }
         i += 1;
         continue;
       }
-      if (ch === quote) quote = '';
+      if (ch === quote) {
+        quote = '';
+        quoteOpenIdx = -1;
+      }
       continue;
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
+      quoteOpenIdx = i;
       continue;
     }
     if (ch === ';' || (ch === '&' && raw[i + 1] === '&')) {
@@ -1494,7 +1507,7 @@ function extractGitSyncTargetDir(commandLine, baseCwd) {
     cdTarget = safeStr(t);
     break;
   }
-  if (!cdTarget || /[$%`~]/.test(cdTarget)) return '';
+  if (hasUnsafeShellPathExpansion(cdTarget)) return '';
   const nextCwd = isAbsolute(cdTarget) ? resolve(cdTarget) : resolve(baseCwd || process.cwd(), cdTarget);
   const synced = parseSingleGitSyncClause(clauses[1], nextCwd);
   return synced !== null ? synced : '';
