@@ -40,13 +40,15 @@ const MAX_INVOCATION_KEYS_PER_CONV = 16;
 const MAX_PENDING_BG_VERIFICATIONS = 8;
 const MAX_RECONCILED_BG_TASK_IDS = 64;
 const MAX_PENDING_BG_AGE_MS = 4 * 60 * 60 * 1000;
+const MAX_GIT_HISTORY_TOUCHED_REPOS = 16;
 const SAFE_BG_TASK_ID_RE = /^[A-Za-z0-9_-]{4,128}\/task-[A-Za-z0-9_-]{1,32}$/;
 
 export function resolveEffectiveStopGateMode(config = {}, hostId = '') {
   const raw = safeStr(config?.stopGateMode).toLowerCase() || 'auto';
   if (raw === 'strict') return 'strict';
   if (raw === 'anti-cheat-only') return 'anti-cheat-only';
-  return safeStr(hostId).toLowerCase() === 'antigravity' ? 'anti-cheat-only' : 'strict';
+  if (raw === 'advisory') return 'advisory';
+  return safeStr(hostId).toLowerCase() === 'antigravity' ? 'advisory' : 'strict';
 }
 
 const GIT_SHA_RE = /^[0-9a-f]{4,64}$/i;
@@ -1146,25 +1148,73 @@ function isGateConfigFilePath(filePath) {
   return GATE_CONFIG_BASENAMES.has(base);
 }
 
-function collectDirtyGateConfigFiles(gitDirtyStates = [], editedFiles = []) {
+function isFileInSubdirOrAncestorChain(absFile, scopeDirKey, repoRootKey = '') {
+  if (!absFile || !scopeDirKey) return true;
+  if (isPathInsideDirKey(absFile, scopeDirKey)) return true;
+  const parentKey = canonicalRealKeyNormalized(dirname(absFile));
+  if (!parentKey) return false;
+  const isAncestorOfScope = scopeDirKey === parentKey || scopeDirKey.startsWith(`${parentKey}/`);
+  if (!isAncestorOfScope) return false;
+  if (!repoRootKey) return true;
+  return parentKey === repoRootKey || parentKey.startsWith(`${repoRootKey}/`);
+}
+
+function isGateConfigJsonWeakening(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  if (raw.gateEnabled === false || raw.stopGateEnabled === false) return true;
+  if (raw.antiCheatEnabled === false || raw.anti_cheat_enabled === false) return true;
+  const disabledRules = normalizeStringList(
+    raw.disabledRules ?? raw.disabledAntiCheatRules ?? raw.disabled_rules,
+    32,
+  );
+  if (disabledRules.length > 0) return true;
+  return false;
+}
+
+function collectDirtyGateConfigFiles(gitDirtyStates = [], editedFiles = [], options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const caseInsensitive =
+    typeof opts.caseInsensitiveRelKeys === 'boolean'
+      ? opts.caseInsensitiveRelKeys
+      : process.platform === 'win32';
+  const excludeRelKeys = opts.excludeRelKeys instanceof Set ? opts.excludeRelKeys : null;
+  const scopeDirKey = safeStr(opts.scopeDirKey);
+  const applySubdirScope = Boolean(opts.applySubdirScope && scopeDirKey);
+  const fallbackBaseDir = safeStr(opts.baseDir || opts.cwd);
+
   const out = [];
   const seen = new Set();
-  const push = (relOrAbs) => {
+  const push = (relOrAbs, baseRoot = '') => {
     const cleaned = normalizePosixSlashes(safeStr(relOrAbs));
     if (!cleaned || !isGateConfigFilePath(cleaned)) return;
-    const key = cleaned.toLowerCase();
-    if (seen.has(key)) return;
+    const abs = resolveAbsPath(cleaned, baseRoot || fallbackBaseDir);
+    if (applySubdirScope && abs) {
+      const repoRootKey = baseRoot ? canonicalRealKeyNormalized(baseRoot) : '';
+      if (!isFileInSubdirOrAncestorChain(abs, scopeDirKey, repoRootKey)) {
+        return;
+      }
+    }
+    const key = abs ? canonicalRealKeyNormalized(abs) : cleaned.toLowerCase();
+    if (!key || seen.has(key)) return;
     seen.add(key);
-    out.push(cleaned);
+    out.push({ file: cleaned, absPath: abs });
   };
 
   for (const state of Array.isArray(gitDirtyStates) ? gitDirtyStates : []) {
     if (!state || typeof state !== 'object') continue;
-    for (const f of Array.isArray(state.dirtyFiles) ? state.dirtyFiles : []) push(f);
-    for (const f of Array.isArray(state.untrackedFiles) ? state.untrackedFiles : []) push(f);
+    const stateRoot = safeStr(state.repoRoot) || fallbackBaseDir;
+    const files = [
+      ...(Array.isArray(state.dirtyFiles) ? state.dirtyFiles : []),
+      ...(Array.isArray(state.untrackedFiles) ? state.untrackedFiles : []),
+    ];
+    for (const f of files) {
+      const relKey = normalizeRelPathKey(f, caseInsensitive);
+      if (excludeRelKeys && relKey && excludeRelKeys.has(relKey)) continue;
+      push(f, stateRoot);
+    }
   }
   for (const f of Array.isArray(editedFiles) ? editedFiles : []) {
-    push(f);
+    push(f, fallbackBaseDir);
   }
   return out;
 }
@@ -1173,7 +1223,7 @@ function buildGateConfigTamperFindings(dirtyGateConfigFiles, projectConfigs = []
   if (!Array.isArray(dirtyGateConfigFiles) || dirtyGateConfigFiles.length === 0) {
     return [];
   }
-  const hasWeakeningSetting = projectConfigs.some(
+  const fallbackHasWeakening = projectConfigs.some(
     (cfg) =>
       cfg &&
       (cfg.gateEnabled === false ||
@@ -1181,17 +1231,31 @@ function buildGateConfigTamperFindings(dirtyGateConfigFiles, projectConfigs = []
         cfg.rawAntiCheatDisabled === true ||
         (Array.isArray(cfg.disabledRules) && cfg.disabledRules.length > 0)),
   );
-  if (!hasWeakeningSetting) {
-    return [];
+  const findings = [];
+  for (const entry of dirtyGateConfigFiles) {
+    const file = typeof entry === 'string' ? entry : safeStr(entry?.file);
+    const absPath = typeof entry === 'string' ? '' : safeStr(entry?.absPath);
+    if (!file) continue;
+
+    let fileWeakens = false;
+    if (absPath && safeStat(absPath)?.isFile() && isNotSymlink(absPath)) {
+      const parsed = readJsonSafe(absPath, null);
+      fileWeakens = isGateConfigJsonWeakening(parsed);
+    } else {
+      fileWeakens = fallbackHasWeakening;
+    }
+    if (!fileWeakens) continue;
+
+    findings.push({
+      ruleId: 'CONFIG_RELAXATION',
+      severity: 'critical',
+      file,
+      line: 1,
+      snippet: file,
+      message: `Uncommitted modification to ${file} attempts to disable or relax SoberLoop verification/anti-cheat gate`,
+    });
   }
-  return dirtyGateConfigFiles.map((file) => ({
-    ruleId: 'CONFIG_RELAXATION',
-    severity: 'critical',
-    file,
-    line: 1,
-    snippet: file,
-    message: `Uncommitted modification to ${file} attempts to disable or relax SoberLoop verification/anti-cheat gate`,
-  }));
+  return findings;
 }
 
 function collectDistinctGitRepoRoots(
@@ -1337,6 +1401,207 @@ function mergeFindingsDeduped(lists) {
     }
   }
   return merged;
+}
+
+function canonicalRealKeyNormalized(targetPath) {
+  const clean = safeStr(targetPath);
+  if (!clean) return '';
+  return normalizePosixSlashes(canonicalFileKey(canonicalRealDir(clean))).replace(/\/+$/, '');
+}
+
+function isPathInsideDirKey(absPath, dirKey) {
+  if (!absPath || !dirKey) return false;
+  const fKey = canonicalRealKeyNormalized(absPath);
+  return Boolean(fKey && (fKey === dirKey || fKey.startsWith(`${dirKey}/`)));
+}
+
+function scopeFindingsToSubtree(findings, repoRoot, scopeDirKey, options = {}) {
+  if (!Array.isArray(findings) || findings.length === 0 || !repoRoot || !scopeDirKey) {
+    return Array.isArray(findings) ? findings : [];
+  }
+  const includeAncestorLockedConfigs = options?.includeAncestorLockedConfigs === true;
+  const repoRootKey = safeStr(options?.repoRootKey) || canonicalRealKeyNormalized(repoRoot);
+  return findings.filter((item) => {
+    const fileRel = safeStr(item?.file);
+    if (!fileRel) return true;
+    const abs = resolveAbsPath(fileRel, repoRoot);
+    if (!abs) return true;
+    if (isPathInsideDirKey(abs, scopeDirKey)) return true;
+    if (includeAncestorLockedConfigs) {
+      const base = basename(normalizePosixSlashes(fileRel));
+      if (LOCKED_CONFIG_BASENAME_RE.test(base) || isGateConfigFilePath(base)) {
+        return isFileInSubdirOrAncestorChain(abs, scopeDirKey, repoRootKey);
+      }
+    }
+    return false;
+  });
+}
+
+function unquoteGitDiffPath(rawPath) {
+  let s = safeStr(rawPath);
+  if (!s || s === '/dev/null') return '';
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    s = s.slice(1, -1).replace(/\\(["\\])/g, '$1');
+  }
+  if (s.startsWith('a/') || s.startsWith('b/')) {
+    s = s.slice(2);
+  }
+  return normalizePosixSlashes(s).replace(/^\/+/, '');
+}
+
+function extractUnifiedDiffPaths(diffText) {
+  if (typeof diffText !== 'string' || !diffText) return [];
+  const out = [];
+  const seen = new Set();
+  const push = (raw) => {
+    const clean = unquoteGitDiffPath(raw);
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    out.push(clean);
+  };
+  const lines = diffText.split(/\r?\n/);
+  for (const line of lines) {
+    if (line.startsWith('+++ ')) {
+      push(line.slice(4).split('\t')[0]);
+    } else if (line.startsWith('--- ')) {
+      push(line.slice(4).split('\t')[0]);
+    } else if (line.startsWith('diff --git ')) {
+      const m = /^diff --git (?:"([^"]+)"|(\S+)) (?:"([^"]+)"|(\S+))/.exec(line);
+      if (m) {
+        push(m[1] || m[2] || '');
+        push(m[3] || m[4] || '');
+      }
+    }
+  }
+  return out;
+}
+
+function collectCommittedOverlapRelKeys(
+  committedDiff,
+  repoRoot,
+  toolEditedFiles = [],
+  fallbackCwd = '',
+  caseInsensitive = process.platform === 'win32',
+) {
+  const overlap = new Set();
+  if (!committedDiff || !repoRoot || !Array.isArray(toolEditedFiles) || toolEditedFiles.length === 0) {
+    return overlap;
+  }
+  const editedRealKeys = new Set();
+  for (const f of toolEditedFiles) {
+    const abs = resolveAbsPath(f, fallbackCwd || repoRoot);
+    if (!abs) continue;
+    const k = canonicalRealKeyNormalized(abs);
+    if (k) editedRealKeys.add(k);
+  }
+  if (editedRealKeys.size === 0) return overlap;
+
+  for (const rel of extractUnifiedDiffPaths(committedDiff)) {
+    const abs = resolveAbsPath(rel, repoRoot);
+    if (!abs) continue;
+    const k = canonicalRealKeyNormalized(abs);
+    if (k && editedRealKeys.has(k)) {
+      const relKey = normalizeRelPathKey(rel, caseInsensitive);
+      if (relKey) overlap.add(relKey);
+    }
+  }
+  return overlap;
+}
+
+function filterFindingsByIncludedRelKeys(
+  findings,
+  includedRelKeys,
+  caseInsensitive = process.platform === 'win32',
+) {
+  if (!Array.isArray(findings) || findings.length === 0) return [];
+  if (!includedRelKeys || includedRelKeys.size === 0) return [];
+  return findings.filter((item) => {
+    const relKey = normalizeRelPathKey(item?.file || '', caseInsensitive);
+    return Boolean(relKey && includedRelKeys.has(relKey));
+  });
+}
+
+function computeDiskContentHash16(absPath) {
+  if (!absPath || !isNotSymlink(absPath)) return '';
+  const st = safeStat(absPath);
+  if (!st || !st.isFile() || st.size > MAX_SINGLE_FILE_HASH_BYTES) return '';
+  try {
+    const buf = readFileSync(absPath);
+    return createHash('sha256').update(buf).digest('hex').slice(0, 16);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Identify repo-relative keys of unstaged dirty/untracked files whose live disk content
+ * matches the exact SHA-256 hash written by a concurrent sibling conversation (and NOT edited
+ * by this conversation). Any shell mutation or staged index change breaks the hash/staged check.
+ */
+function collectSiblingOwnedRelKeys(
+  gitDirtyState,
+  siblingFileHashes,
+  toolEditedFiles = [],
+  cwd = '',
+  caseInsensitive = process.platform === 'win32',
+) {
+  const excluded = new Set();
+  if (
+    !gitDirtyState?.isGitRepo ||
+    !gitDirtyState.repoRoot ||
+    !siblingFileHashes ||
+    typeof siblingFileHashes !== 'object' ||
+    Array.isArray(siblingFileHashes)
+  ) {
+    return excluded;
+  }
+  const siblingNormalized = new Map();
+  for (const [rawKey, hashes] of Object.entries(siblingFileHashes)) {
+    if (!Array.isArray(hashes) || hashes.length === 0) continue;
+    const normKey = canonicalRealKeyNormalized(rawKey);
+    if (!normKey) continue;
+    const set = siblingNormalized.get(normKey) || new Set();
+    for (const h of hashes) {
+      const clean = safeStr(h).toLowerCase();
+      if (clean) set.add(clean);
+    }
+    if (set.size > 0) siblingNormalized.set(normKey, set);
+  }
+  if (siblingNormalized.size === 0) return excluded;
+
+  const ownEditedKeys = new Set();
+  for (const f of Array.isArray(toolEditedFiles) ? toolEditedFiles : []) {
+    const abs = resolveAbsPath(f, cwd || gitDirtyState.repoRoot);
+    if (!abs) continue;
+    const k = canonicalRealKeyNormalized(abs);
+    if (k) ownEditedKeys.add(k);
+  }
+
+  const stagedSet = new Set(
+    (Array.isArray(gitDirtyState.stagedFiles) ? gitDirtyState.stagedFiles : [])
+      .map((rel) => normalizeRelPathKey(rel, caseInsensitive))
+      .filter(Boolean),
+  );
+
+  const allGitFiles = [
+    ...(Array.isArray(gitDirtyState.dirtyFiles) ? gitDirtyState.dirtyFiles : []),
+    ...(Array.isArray(gitDirtyState.untrackedFiles) ? gitDirtyState.untrackedFiles : []),
+  ];
+  for (const rel of allGitFiles) {
+    const relKey = normalizeRelPathKey(rel, caseInsensitive);
+    if (!relKey || stagedSet.has(relKey)) continue;
+    const abs = resolveAbsPath(rel, gitDirtyState.repoRoot);
+    if (!abs) continue;
+    const absKey = canonicalRealKeyNormalized(abs);
+    if (!absKey || ownEditedKeys.has(absKey)) continue;
+    const expectedHashes = siblingNormalized.get(absKey);
+    if (!expectedHashes || expectedHashes.size === 0) continue;
+    const liveHash = computeDiskContentHash16(abs);
+    if (liveHash && expectedHashes.has(liveHash)) {
+      excluded.add(relKey);
+    }
+  }
+  return excluded;
 }
 
 /**
@@ -1563,11 +1828,6 @@ export function classifyVerificationOutcome(input = {}) {
       src.projectConfig && typeof src.projectConfig === 'object'
         ? src.projectConfig
         : loadProjectGateConfig(src.projectRoot);
-    const dirtyGateCfgs = collectDirtyGateConfigFiles([dirty], []);
-    const gateConfigTampered = dirtyGateCfgs.length > 0;
-    const effectiveAntiCheatOpts = gateConfigTampered
-      ? { ...(src.antiCheatOptions || {}), disabledRules: [], ignorePaths: [] }
-      : src.antiCheatOptions || {};
     const caseInsensitiveRelKeys =
       typeof src.caseInsensitiveRelKeys === 'boolean'
         ? src.caseInsensitiveRelKeys
@@ -1579,13 +1839,49 @@ export function classifyVerificationOutcome(input = {}) {
       src.cwd || src.projectRoot,
       caseInsensitiveRelKeys,
     );
+    const siblingOwned = collectSiblingOwnedRelKeys(
+      dirty,
+      src.siblingFileHashes,
+      src.editedFiles || [],
+      src.cwd || src.projectRoot,
+      caseInsensitiveRelKeys,
+    );
+    for (const relKey of siblingOwned) untouchedPreExisting.add(relKey);
+    const effectiveRepoRoot = safeStr(dirty?.repoRoot) || safeStr(src.projectRoot);
+    const normRepoKey = canonicalRealKeyNormalized(effectiveRepoRoot);
+    const normCwdKey = canonicalRealKeyNormalized(src.cwd);
+    const cwdInsideRepo = Boolean(normCwdKey && normRepoKey && normCwdKey.startsWith(`${normRepoKey}/`));
+    const hasEditsOutsideCwd =
+      cwdInsideRepo &&
+      (Array.isArray(src.editedFiles) ? src.editedFiles : []).some((f) => {
+        const abs = resolveAbsPath(f, src.cwd || effectiveRepoRoot);
+        return Boolean(abs && isPathInsideDirKey(abs, normRepoKey) && !isPathInsideDirKey(abs, normCwdKey));
+      });
+    const applySubdirScope = cwdInsideRepo && !hasEditsOutsideCwd;
+    const dirtyGateCfgs = collectDirtyGateConfigFiles([dirty], [], {
+      excludeRelKeys: untouchedPreExisting,
+      scopeDirKey: normCwdKey,
+      applySubdirScope,
+      baseDir: effectiveRepoRoot,
+      caseInsensitiveRelKeys,
+    });
+    const tamperFindings = buildGateConfigTamperFindings(dirtyGateCfgs, [loadedCfg]);
+    const gateConfigTampered = dirtyGateCfgs.length > 0;
+    const effectiveAntiCheatOpts = gateConfigTampered
+      ? { ...(src.antiCheatOptions || {}), disabledRules: [], ignorePaths: [] }
+      : src.antiCheatOptions || {};
     const scan = runCombinedAntiCheatScan(src.projectRoot, dirty, {
       ...effectiveAntiCheatOpts,
       excludeRelKeys: untouchedPreExisting,
       caseInsensitiveRelKeys,
     });
-    const tamperFindings = buildGateConfigTamperFindings(dirtyGateCfgs, [loadedCfg]);
-    antiCheatFindings = mergeFindingsDeduped([scan.findings, tamperFindings]);
+    const scopedScanFindings = applySubdirScope
+      ? scopeFindingsToSubtree(scan.findings, effectiveRepoRoot, normCwdKey, {
+          includeAncestorLockedConfigs: true,
+          repoRootKey: normRepoKey,
+        })
+      : scan.findings;
+    antiCheatFindings = mergeFindingsDeduped([scopedScanFindings, tamperFindings]);
   }
 
   if (Array.isArray(antiCheatFindings) && antiCheatFindings.length > 0) {
@@ -1826,22 +2122,12 @@ export function computeWorkspaceCodeFingerprint(
     pushIfCode(abs, false);
   }
 
-  const normalizedCwdKey = safeStr(cwd)
-    ? normalizePosixSlashes(canonicalFileKey(canonicalRealDir(cwd))).replace(/\/+$/, '')
-    : '';
-
-  const isInsidePathKey = (fileAbs, dirKey) => {
-    if (!fileAbs || !dirKey) return false;
-    const fKey = normalizePosixSlashes(canonicalFileKey(fileAbs));
-    return fKey === dirKey || fKey.startsWith(`${dirKey}/`);
-  };
+  const normalizedCwdKey = safeStr(cwd) ? canonicalRealKeyNormalized(cwd) : '';
 
   for (const dirty of dirtyList) {
     if (dirty && dirty.isGitRepo) {
       const gitBase = dirty.repoRoot || effectiveRoot;
-      const gitBaseKey = gitBase
-        ? normalizePosixSlashes(canonicalFileKey(canonicalRealDir(gitBase))).replace(/\/+$/, '')
-        : '';
+      const gitBaseKey = gitBase ? canonicalRealKeyNormalized(gitBase) : '';
       // In a monorepo where the user's workspace `cwd` is strictly a subdirectory of `gitBase`
       // and this session has not explicitly edited files outside `cwd` in this repo, scope
       // Git ground-truth dirty discovery to `cwd` so unrelated sibling packages do not hijack Stop.
@@ -1850,7 +2136,7 @@ export function computeWorkspaceCodeFingerprint(
       );
       const hasToolEditsOutsideCwdInRepo =
         cwdStrictlyInsideRepo &&
-        absEditedFiles.some((f) => isInsidePathKey(f, gitBaseKey) && !isInsidePathKey(f, normalizedCwdKey));
+        absEditedFiles.some((f) => isPathInsideDirKey(f, gitBaseKey) && !isPathInsideDirKey(f, normalizedCwdKey));
       const scopeToCwd = cwdStrictlyInsideRepo && !hasToolEditsOutsideCwdInRepo;
       const untouchedPreExisting = collectUntouchedPreExistingRelKeys(
         dirty,
@@ -1859,6 +2145,14 @@ export function computeWorkspaceCodeFingerprint(
         cwd || effectiveRoot,
         caseInsensitive,
       );
+      const siblingOwned = collectSiblingOwnedRelKeys(
+        dirty,
+        options?.siblingFileHashes,
+        absEditedFiles,
+        cwd || effectiveRoot,
+        caseInsensitive,
+      );
+      for (const relKey of siblingOwned) untouchedPreExisting.add(relKey);
 
       const gitFiles = [
         ...(Array.isArray(dirty.dirtyFiles) ? dirty.dirtyFiles : []),
@@ -1870,7 +2164,7 @@ export function computeWorkspaceCodeFingerprint(
           continue;
         }
         const abs = resolveAbsPath(rel, gitBase);
-        if (scopeToCwd && !isInsidePathKey(abs, normalizedCwdKey)) {
+        if (scopeToCwd && !isPathInsideDirKey(abs, normalizedCwdKey)) {
           continue;
         }
         pushIfCode(abs, true);
@@ -2032,22 +2326,6 @@ export function evaluateStopGate(context = {}) {
   const allDirtyStates = repoEntries.map((e) => e.dirty).filter(Boolean);
   const gitDirtyState = allDirtyStates[0] || null;
 
-  // Anti-self-disable check: uncommitted/untracked `.soberloop.json` or `.quietgate.json`
-  // MUST NOT disable the Stop gate or anti-cheat rules.
-  const dirtyGateConfigFiles = collectDirtyGateConfigFiles(allDirtyStates, toolEditedFiles);
-  const gateConfigTampered = dirtyGateConfigFiles.length > 0;
-  const allProjectConfigs = [
-    projectConfig,
-    ...repoEntries.map((e) => e.config).filter((c) => c && c !== projectConfig),
-  ];
-
-  if (
-    !gateConfigTampered &&
-    (projectConfig.gateEnabled === false || projectConfig.stopGateEnabled === false)
-  ) {
-    return allow('project_gate_disabled', { projectRoot });
-  }
-
   const caseInsensitiveRelKeys =
     typeof ctx.caseInsensitiveRelKeys === 'boolean'
       ? ctx.caseInsensitiveRelKeys
@@ -2060,13 +2338,101 @@ export function evaluateStopGate(context = {}) {
         ? convState.baselineDirtyByRepo
         : null;
 
+  const siblingFileHashes =
+    ctx.siblingFileHashes && typeof ctx.siblingFileHashes === 'object' && !Array.isArray(ctx.siblingFileHashes)
+      ? ctx.siblingFileHashes
+      : null;
+
+  const normFallbackCwd = fallbackCwd ? canonicalRealKeyNormalized(fallbackCwd) : '';
+
+  // Precompute per-repo scoping & exclusions once so dirty gate-config checks and anti-cheat scans stay aligned.
+  const entryMetaList = repoEntries.map((entry) => {
+    const normEntryRoot = entry.root ? canonicalRealKeyNormalized(entry.root) : '';
+    const scopedSubdir = Boolean(
+      normFallbackCwd && normEntryRoot && normFallbackCwd.startsWith(`${normEntryRoot}/`),
+    );
+    const hasToolEditsOutsideCwdInRepo =
+      scopedSubdir &&
+      toolEditedFiles.some((f) => {
+        const abs = resolveAbsPath(f, fallbackCwd || entry.root);
+        return Boolean(
+          abs && isPathInsideDirKey(abs, normEntryRoot) && !isPathInsideDirKey(abs, normFallbackCwd),
+        );
+      });
+    const applySubdirScope = scopedSubdir && !hasToolEditsOutsideCwdInRepo;
+    const untouchedPreExisting = collectUntouchedPreExistingRelKeys(
+      entry.dirty,
+      baselineDirtyByRepo,
+      toolEditedFiles,
+      fallbackCwd || entry.root,
+      caseInsensitiveRelKeys,
+    );
+    const siblingOwned = collectSiblingOwnedRelKeys(
+      entry.dirty,
+      siblingFileHashes,
+      toolEditedFiles,
+      fallbackCwd || entry.root,
+      caseInsensitiveRelKeys,
+    );
+    for (const relKey of siblingOwned) untouchedPreExisting.add(relKey);
+    const dirtyGateCfgs = collectDirtyGateConfigFiles([entry.dirty], toolEditedFiles, {
+      excludeRelKeys: untouchedPreExisting,
+      scopeDirKey: normFallbackCwd,
+      applySubdirScope,
+      baseDir: entry.root || fallbackCwd,
+      caseInsensitiveRelKeys,
+    });
+    return {
+      entry,
+      normEntryRoot,
+      applySubdirScope,
+      untouchedPreExisting,
+      dirtyGateCfgs,
+    };
+  });
+
+  // Anti-self-disable check: uncommitted/untracked `.soberloop.json` or `.quietgate.json`
+  // within this conversation's active scope MUST NOT disable the Stop gate or anti-cheat rules.
+  const dirtyGateConfigFiles = [];
+  const seenGateCfgKeys = new Set();
+  const pushGateCfg = (item) => {
+    const key = item.absPath ? canonicalRealKeyNormalized(item.absPath) : item.file.toLowerCase();
+    if (!key || seenGateCfgKeys.has(key)) return;
+    seenGateCfgKeys.add(key);
+    dirtyGateConfigFiles.push(item);
+  };
+  for (const meta of entryMetaList) {
+    for (const item of meta.dirtyGateCfgs) pushGateCfg(item);
+  }
+  if (entryMetaList.length === 0) {
+    for (const item of collectDirtyGateConfigFiles(allDirtyStates, toolEditedFiles, {
+      baseDir: projectRoot || fallbackCwd,
+      caseInsensitiveRelKeys,
+    })) {
+      pushGateCfg(item);
+    }
+  }
+  const allProjectConfigs = [
+    projectConfig,
+    ...repoEntries.map((e) => e.config).filter((c) => c && c !== projectConfig),
+  ];
+  const tamperFindings = buildGateConfigTamperFindings(dirtyGateConfigFiles, allProjectConfigs);
+  const gateConfigTampered = dirtyGateConfigFiles.length > 0;
+
+  if (
+    !gateConfigTampered &&
+    (projectConfig.gateEnabled === false || projectConfig.stopGateEnabled === false)
+  ) {
+    return allow('project_gate_disabled', { projectRoot });
+  }
+
   const wsInfo = computeWorkspaceCodeFingerprint(
     projectRoot,
     toolEditedFiles,
     fallbackCwd,
     ctx.runGitCheck === false ? null : allDirtyStates,
     baselineDirtyByRepo,
-    { caseInsensitiveRelKeys },
+    { caseInsensitiveRelKeys, siblingFileHashes },
   );
   const { codeFiles, gitDetectedCodeFiles } = wsInfo;
   let currentFingerprint = wsInfo.fingerprint;
@@ -2074,13 +2440,22 @@ export function evaluateStopGate(context = {}) {
   // Rule 5: Anti-cheat scan across ALL distinct repos (runs before honest-blocked allow so cheating is NEVER excused).
   // Project `.soberloop.json` is NEVER allowed to disable `antiCheatEnabled`.
   const antiCheatEnabled = config.antiCheatEnabled !== false && ctx.runAntiCheat !== false;
+  const hasCommitAttribution = Array.isArray(ctx.gitHistoryTouchedRepos);
+  const touchedRepoKeys = hasCommitAttribution
+    ? new Set(
+        ctx.gitHistoryTouchedRepos
+          .map((r) => canonicalRealKeyNormalized(r))
+          .filter(Boolean),
+      )
+    : null;
   let antiCheatFindings = [];
   if (antiCheatEnabled) {
     const findingLists = [];
     if (ctx.antiCheatResult && typeof ctx.antiCheatResult === 'object') {
       findingLists.push(Array.isArray(ctx.antiCheatResult.findings) ? ctx.antiCheatResult.findings : []);
-    } else if (repoEntries.length > 0) {
-      for (const entry of repoEntries) {
+    } else if (entryMetaList.length > 0) {
+      for (const meta of entryMetaList) {
+        const { entry, normEntryRoot, applySubdirScope, untouchedPreExisting, dirtyGateCfgs } = meta;
         if (!entry.root) continue;
         const baselineHeadSha = lookupRepoBaselineHead(baselineHeadByRepo, entry.root);
         const currentHeadSha = safeStr(entry.dirty?.headSha);
@@ -2091,20 +2466,6 @@ export function evaluateStopGate(context = {}) {
             currentHeadSha &&
             shasDiffer(baselineHeadSha, currentHeadSha),
         );
-        const normEntryRoot = normalizePosixSlashes(canonicalFileKey(canonicalRealDir(entry.root))).replace(/\/+$/, '');
-        const normFallbackCwd = fallbackCwd
-          ? normalizePosixSlashes(canonicalFileKey(canonicalRealDir(fallbackCwd))).replace(/\/+$/, '')
-          : '';
-        const scopedSubdir = Boolean(
-          normFallbackCwd && normEntryRoot && normFallbackCwd.startsWith(`${normEntryRoot}/`),
-        );
-        const untouchedPreExisting = collectUntouchedPreExistingRelKeys(
-          entry.dirty,
-          baselineDirtyByRepo,
-          toolEditedFiles,
-          fallbackCwd || entry.root,
-          caseInsensitiveRelKeys,
-        );
         const entryDirtyList = [
           ...(Array.isArray(entry.dirty?.dirtyFiles) ? entry.dirty.dirtyFiles : []),
           ...(Array.isArray(entry.dirty?.untrackedFiles) ? entry.dirty.untrackedFiles : []),
@@ -2112,18 +2473,22 @@ export function evaluateStopGate(context = {}) {
           const relKey = normalizeRelPathKey(rel, caseInsensitiveRelKeys);
           return !relKey || !untouchedPreExisting.has(relKey);
         });
-        const relevantEntryDirtyCount = scopedSubdir
+        const relevantEntryDirtyCount = applySubdirScope
           ? entryDirtyList.filter((rel) => {
               const abs = resolveAbsPath(rel, entry.root);
-              const k = abs ? normalizePosixSlashes(canonicalFileKey(abs)) : '';
-              return Boolean(k && (k === normFallbackCwd || k.startsWith(`${normFallbackCwd}/`)));
+              if (!abs) return false;
+              if (isPathInsideDirKey(abs, normFallbackCwd)) return true;
+              const base = basename(normalizePosixSlashes(rel));
+              if (LOCKED_CONFIG_BASENAME_RE.test(base) || isGateConfigFilePath(base)) {
+                return isFileInSubdirOrAncestorChain(abs, normFallbackCwd, normEntryRoot);
+              }
+              return false;
             }).length
           : entryDirtyList.length;
         const hasChanges = codeFiles.length > 0 || relevantEntryDirtyCount > 0;
         if (!hasChanges && !hasCommittedSinceBaseline) continue;
 
-        const entryDirtyGateCfgs = collectDirtyGateConfigFiles([entry.dirty], toolEditedFiles);
-        const ignoreCfgRelax = gateConfigTampered || entryDirtyGateCfgs.length > 0;
+        const ignoreCfgRelax = gateConfigTampered || dirtyGateCfgs.length > 0;
         if (hasChanges) {
           const scan = runCombinedAntiCheatScan(entry.root, entry.dirty, {
             disabledRules: ignoreCfgRelax ? [] : entry.config?.disabledRules || [],
@@ -2131,26 +2496,70 @@ export function evaluateStopGate(context = {}) {
             excludeRelKeys: untouchedPreExisting,
             caseInsensitiveRelKeys,
           });
-          findingLists.push(scan.findings);
+          const dirtyFindings = applySubdirScope
+            ? scopeFindingsToSubtree(scan.findings, entry.root, normFallbackCwd, {
+                includeAncestorLockedConfigs: true,
+                repoRootKey: normEntryRoot,
+              })
+            : scan.findings;
+          findingLists.push(dirtyFindings);
         }
 
         if (hasCommittedSinceBaseline) {
-          const committedDiff = getCommittedDiffSinceBaselineSync(
-            entry.root,
-            baselineHeadSha,
-            MAX_COMMITTED_DIFF_BYTES,
-          );
-          if (committedDiff) {
-            const committedTouchesGateConfig = /^\+\+\+\s+b\/(?:.+\/)?\.(?:soberloop|quietgate)\.json$/m.test(
-              committedDiff,
+          const repoCommittedBySession =
+            !hasCommitAttribution || Boolean(touchedRepoKeys && touchedRepoKeys.has(normEntryRoot));
+          const hasToolEditsInRepo = toolEditedFiles.some((f) => {
+            const abs = resolveAbsPath(f, fallbackCwd || entry.root);
+            return Boolean(abs && isPathInsideDirKey(abs, normEntryRoot));
+          });
+          if (repoCommittedBySession || hasToolEditsInRepo) {
+            const committedDiff = getCommittedDiffSinceBaselineSync(
+              entry.root,
+              baselineHeadSha,
+              MAX_COMMITTED_DIFF_BYTES,
             );
-            const ignoreCommitRelax = ignoreCfgRelax || committedTouchesGateConfig;
-            const committedScan = scanUnifiedDiffForCheating(committedDiff, {
-              disabledRules: ignoreCommitRelax ? [] : entry.config?.disabledRules || [],
-              ignorePaths: ignoreCommitRelax ? [] : entry.config?.ignorePaths || [],
-            });
-            if (Array.isArray(committedScan.findings) && committedScan.findings.length > 0) {
-              findingLists.push(committedScan.findings);
+            if (committedDiff) {
+              const overlapRelKeys = repoCommittedBySession
+                ? null
+                : collectCommittedOverlapRelKeys(
+                    committedDiff,
+                    entry.root,
+                    toolEditedFiles,
+                    fallbackCwd,
+                    caseInsensitiveRelKeys,
+                  );
+              if (repoCommittedBySession || (overlapRelKeys && overlapRelKeys.size > 0)) {
+                const committedTouchesGateConfig = /^\+\+\+\s+b\/(?:.+\/)?\.(?:soberloop|quietgate)\.json$/m.test(
+                  committedDiff,
+                );
+                const ignoreCommitRelax = ignoreCfgRelax || committedTouchesGateConfig;
+                const committedScan = scanUnifiedDiffForCheating(committedDiff, {
+                  disabledRules: ignoreCommitRelax ? [] : entry.config?.disabledRules || [],
+                  ignorePaths: ignoreCommitRelax ? [] : entry.config?.ignorePaths || [],
+                });
+                let committedFindings = Array.isArray(committedScan.findings)
+                  ? committedScan.findings
+                  : [];
+                if (!repoCommittedBySession && overlapRelKeys) {
+                  committedFindings = filterFindingsByIncludedRelKeys(
+                    committedFindings,
+                    overlapRelKeys,
+                    caseInsensitiveRelKeys,
+                  );
+                }
+                // Never discard root config or cross-package cheats committed by THIS session itself
+                if (applySubdirScope && !repoCommittedBySession) {
+                  committedFindings = scopeFindingsToSubtree(
+                    committedFindings,
+                    entry.root,
+                    normFallbackCwd,
+                    { includeAncestorLockedConfigs: true, repoRootKey: normEntryRoot },
+                  );
+                }
+                if (committedFindings.length > 0) {
+                  findingLists.push(committedFindings);
+                }
+              }
             }
           }
         }
@@ -2163,7 +2572,6 @@ export function evaluateStopGate(context = {}) {
       findingLists.push(scan.findings);
     }
 
-    const tamperFindings = buildGateConfigTamperFindings(dirtyGateConfigFiles, allProjectConfigs);
     if (tamperFindings.length > 0) {
       findingLists.push(tamperFindings);
     }
@@ -2187,26 +2595,30 @@ export function evaluateStopGate(context = {}) {
   }
 
   // Compute nudge fingerprint:
-  // - Anti-cheat violations carry `:ac:<digest>` so a prior non-blocking reminder on clean F1
-  //   can never suppress an anti-cheat hard block if `.soberloop.json` or a cheat is introduced.
-  // - Non-blocking `anti-cheat-only` reminders carry `:warn` so upgrading to `strict` mode
-  //   on unchanged F1 is never silently suppressed by an earlier non-blocking reminder.
+  // - Anti-cheat findings use `ac-warn:<digest>` (in `advisory` mode) or `ac:<digest>` (in blocking
+  //   modes), decoupled from unrelated `currentFingerprint` changes so writing scratch files cannot
+  //   re-trigger the exact same unchanged anti-cheat findings, while upgrading `advisory` -> blocking
+  //   or introducing new anti-cheat findings (`D2 !== D1`) still triggers immediately.
+  // - Non-blocking unverified reminders carry `:warn` so upgrading to `strict` on unchanged F1
+  //   is never silently suppressed by an earlier non-blocking reminder.
   const effectiveMode = resolveEffectiveStopGateMode(config, safeStr(ctx.host));
   const antiCheatDigest =
     antiCheatFindings.length > 0
       ? computeShortHash(
           antiCheatFindings
-            .map((f) => `${f.ruleId}:${f.file}:${f.line}`)
+            .map((f) => `${f.ruleId}:${f.file}:${f.line}:${safeStr(f.message).slice(0, 80)}`)
             .sort()
             .join('|'),
           8,
         )
       : '';
   const nudgeFingerprint = antiCheatDigest
-    ? `${currentFingerprint}:ac:${antiCheatDigest}`
-    : effectiveMode === 'anti-cheat-only'
-      ? `${currentFingerprint}:warn`
-      : currentFingerprint;
+    ? effectiveMode === 'advisory'
+      ? `ac-warn:${antiCheatDigest}`
+      : `ac:${antiCheatDigest}`
+    : effectiveMode === 'strict'
+      ? currentFingerprint
+      : `${currentFingerprint}:warn`;
 
   // Loop-prevention Guard 5: Do not re-nudge identical unchanged fingerprint
   const lastNudgedFp = safeStr(convState.lastNudgedFingerprint);
@@ -2246,8 +2658,41 @@ export function evaluateStopGate(context = {}) {
 
   const suggestedCommand = projectConfig.verifyCommand || projectConfig.suggestedCommand || '';
 
-  // Rule 5 enforcement: Anti-cheat violations ALWAYS block (even if assistant wrote STATUS: BLOCKED)
+  // Rule 5 enforcement: Anti-cheat violations ALWAYS trigger before honest-blocked allow.
+  // In `advisory` mode (Antigravity default under `auto`), emit a non-blocking 0-token warning
+  // instead of `decision: "continue"` so already-rendered replies are never repeated or disrupted.
   if (antiCheatFindings.length > 0) {
+    if (effectiveMode === 'advisory') {
+      const shownWarn = antiCheatFindings.slice(0, 5);
+      const summaryList = shownWarn
+        .map((f) => `\`${f.ruleId}\` (${f.file}:${f.line})`)
+        .join(', ');
+      const extraCount =
+        antiCheatFindings.length > shownWarn.length
+          ? ` (+${antiCheatFindings.length - shownWarn.length} more)`
+          : '';
+      const warningMarkdown =
+        `> **SoberLoop Anti-Cheat Warning**: Detected ${antiCheatFindings.length} pattern(s): ${summaryList}${extraCount}. ` +
+        'Inspect these changes or run `soberloop gate check` to verify.';
+      return {
+        decision: 'allow',
+        action: 'warn',
+        shouldContinue: false,
+        reasonCode: 'warn_anti_cheat_violation',
+        reason: warningMarkdown,
+        warningMarkdown,
+        projectRoot,
+        codeFiles,
+        gitDetectedCodeFiles,
+        currentFingerprint,
+        nudgeFingerprint,
+        lastVerifiedFingerprint: safeStr(convState.lastVerifiedFingerprint),
+        antiCheatFindings,
+        suggestedCommand,
+        honestKind: null,
+      };
+    }
+
     const shown = antiCheatFindings.slice(0, 8);
     const details = shown
       .map((f) => `- [${f.ruleId}] ${f.file}:${f.line} - ${f.message}`)
@@ -2265,7 +2710,7 @@ export function evaluateStopGate(context = {}) {
       `${details}${extraNote}\n` +
       `Remove these test skips, weakened assertions, suppressions, config relaxations, or exit-code masks.${verifyHint} ` +
       'If a real blocker prevents fixing the root cause, revert the bypass and report `STATUS: BLOCKED` honestly. ' +
-      'Note: when Stop is blocked, the host may withhold your previous reply from the user; include your complete answer in your final response.';
+      'Address only the verification gap above concisely; do not repeat previously sent prose verbatim.';
 
     return {
       decision: 'block',
@@ -2334,7 +2779,7 @@ export function evaluateStopGate(context = {}) {
 
   const stateWord = isStale ? 'modified after the last passing verification (STALE)' : 'unverified';
 
-  if (effectiveMode === 'anti-cheat-only') {
+  if (effectiveMode === 'advisory' || effectiveMode === 'anti-cheat-only') {
     const shortCmd = suggestedCommand ? ` Run \`${suggestedCommand}\` when ready.` : '';
     const warningMarkdown =
       `> **SoberLoop Reminder**: ${codeFiles.length} code file(s) are ${stateWord} (${displayedFiles}${moreFiles}).${shortCmd}`;
@@ -2361,7 +2806,7 @@ export function evaluateStopGate(context = {}) {
     `[SoberLoop Verification Gate] ${codeFiles.length} code file(s) are ${stateWord}: ${displayedFiles}${moreFiles}${gitNote}. ` +
     `${cmdHint} ` +
     'If you are genuinely blocked by an external issue or need user input, reply with `STATUS: BLOCKED` and explain the blocker honestly without weakening tests. ' +
-    'Note: when Stop is blocked, the host may withhold your previous reply from the user; after verifying, include your full answer for the user in your final response.';
+    'After verifying, address only the verification result concisely; do not repeat previously sent prose verbatim.';
 
   return {
     decision: 'block',
@@ -2417,6 +2862,7 @@ function createEmptyConvDispatch() {
     pendingGitSync: null,
     pendingBackgroundVerifications: [],
     reconciledBackgroundTaskIds: [],
+    gitHistoryTouchedRepos: [],
     hasExecutedShellOrWrite: false,
     updatedAt: '',
   };
@@ -2466,6 +2912,21 @@ function normalizeReconciledBackgroundTaskIds(rawList) {
   }
   return out.length > MAX_RECONCILED_BG_TASK_IDS
     ? out.slice(out.length - MAX_RECONCILED_BG_TASK_IDS)
+    : out;
+}
+
+function normalizeGitHistoryTouchedRepos(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of rawList) {
+    const val = safeStr(raw).slice(0, 260);
+    if (!val || seen.has(val)) continue;
+    seen.add(val);
+    out.push(val);
+  }
+  return out.length > MAX_GIT_HISTORY_TOUCHED_REPOS
+    ? out.slice(out.length - MAX_GIT_HISTORY_TOUCHED_REPOS)
     : out;
 }
 
@@ -2519,6 +2980,7 @@ function normalizeConvDispatch(raw) {
     reconciledBackgroundTaskIds: normalizeReconciledBackgroundTaskIds(
       src.reconciledBackgroundTaskIds,
     ),
+    gitHistoryTouchedRepos: normalizeGitHistoryTouchedRepos(src.gitHistoryTouchedRepos),
     hasExecutedShellOrWrite: Boolean(src.hasExecutedShellOrWrite),
     updatedAt: safeStr(src.updatedAt),
   };

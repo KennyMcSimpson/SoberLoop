@@ -56,6 +56,7 @@ function makeEmptyDirtyState() {
     branch: '',
     dirtyFiles: [],
     untrackedFiles: [],
+    stagedFiles: [],
     dirtyFileHashes: Object.create(null),
     dirtyFingerprint: '',
   };
@@ -808,6 +809,7 @@ export function getWorkspaceDirtyStateSync(cwd, { timeoutMs = 4000 } = {}) {
       branch,
       dirtyFiles: [],
       untrackedFiles: [],
+      stagedFiles: [],
       dirtyFileHashes: Object.create(null),
       dirtyFingerprint: '',
     };
@@ -844,6 +846,7 @@ export function getWorkspaceDirtyStateSync(cwd, { timeoutMs = 4000 } = {}) {
     branch,
     dirtyFiles,
     untrackedFiles,
+    stagedFiles: stagedPaths,
     dirtyFileHashes,
     dirtyFingerprint,
   };

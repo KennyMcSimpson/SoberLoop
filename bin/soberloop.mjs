@@ -1546,7 +1546,7 @@ async function cmdGate(positional, flags) {
 
   if (sub === 'mode') {
     const requested = safeStr(positional[1]).toLowerCase();
-    const allowedModes = new Set(['auto', 'strict', 'anti-cheat-only']);
+    const allowedModes = new Set(['auto', 'advisory', 'strict', 'anti-cheat-only']);
     if (!requested) {
       const cfg = loadConfig(dataDir);
       const payload = { ok: true, action: 'mode', stopGateMode: cfg.stopGateMode || 'auto', config: cfg };
@@ -1555,7 +1555,7 @@ async function cmdGate(positional, flags) {
       return 0;
     }
     if (!allowedModes.has(requested)) {
-      const errMsg = `Invalid stopGateMode "${requested}". Use: auto, strict, anti-cheat-only`;
+      const errMsg = `Invalid stopGateMode "${requested}". Use: auto, advisory, strict, anti-cheat-only`;
       if (asJson) printJson({ ok: false, error: errMsg });
       else process.stderr.write(`Error: ${errMsg}\n`);
       return 2;

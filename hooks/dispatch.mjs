@@ -15,9 +15,9 @@
  * - Enforces self-protection on human-owned `/pin` invariants and runtime state files.
  */
 
-import { randomBytes } from 'node:crypto';
-import { closeSync, openSync, readSync, realpathSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getAdapter } from '../adapters/index.mjs';
 import {
@@ -42,6 +42,7 @@ import {
   truncateText,
 } from '../core/fs-utils.mjs';
 import {
+  getGitRepoRootSync,
   getWorkspaceDirtyStateSync,
   isHeadAtRemoteTrackingRefSync,
 } from '../core/git-anchor.mjs';
@@ -60,10 +61,12 @@ import {
   drainFeedback,
   enqueueFeedback,
   getConversationRuntime,
+  getSiblingSessionFileHashes,
   loadConfig,
   loadRepoBaselineSnapshots,
   loadSessionShard,
   peekPendingHandoff,
+  pruneConversationFileHashRing,
   recordCodeEditEvent,
   recordErrorOccurrence,
   recordRepoBaselineHead,
@@ -183,7 +186,41 @@ const GIT_SYNC_FORBIDDEN_FLAGS = new Set([
 ]);
 const LOCAL_PULL_SOURCE_RE = /^(?:\.|\/|\\|~|file:|[A-Za-z]:)/i;
 const CD_SYNC_HEADS = new Set(['cd', 'set-location', 'sl', 'chdir', 'pushd']);
-const GIT_SAFE_GLOBAL_FLAGS = new Set(['-p', '--no-pager', '--no-optional-locks', '--no-advice']);
+const REMOTE_SHELL_HEADS = new Set(['ssh', 'scp', 'sftp']);
+const REMOTE_SHELL_LOCAL_EXEC_RE =
+  /(?:proxycommand|localcommand|permitlocalcommand|proxyjump|remotecommand|knownhostscommand)/i;
+const SHELL_BENIGN_OUTPUT_HEADS = new Set([
+  ...SHELL_READONLY_INSPECT_HEADS,
+  'echo',
+  'printf',
+  'write-host',
+  'write-output',
+  'select-string',
+  'findstr',
+]);
+const GIT_HISTORY_INSPECT_SUBCOMMANDS = new Set([
+  'status',
+  'diff',
+  'log',
+  'show',
+  'rev-parse',
+  'ls-files',
+  'describe',
+  'blame',
+  'shortlog',
+  'grep',
+  'cat-file',
+  'check-ignore',
+  'for-each-ref',
+  'name-rev',
+  'ls-remote',
+  'branch',
+  'tag',
+  'remote',
+]);
+const GIT_HISTORY_INDEX_SUBCOMMANDS = new Set(['add', 'rm', 'mv']);
+const GIT_OR_DOTGIT_MENTION_RE = /\bgit(?:\.exe)?\b|\.git(?:[\\/"'\s;=|&)]|$)/i;
+const GIT_SAFE_LONG_GLOBAL_FLAGS = new Set(['--no-pager', '--no-optional-locks', '--no-advice']);
 const SHELL_WRITE_OR_MUTATE_FLAGS = new Set([
   '-i',
   '--in-place',
@@ -193,11 +230,20 @@ const SHELL_WRITE_OR_MUTATE_FLAGS = new Set([
   '--output',
   '--output-file',
   '--ext-diff',
+  '--textconv',
   '--exec-path',
   '--git-dir',
   '--work-tree',
   '--config-env',
+  '--upload-pack',
+  '--receive-pack',
+  '--exec',
 ]);
+
+function isSafeGitGlobalFlag(tok) {
+  if (tok === '-P') return true;
+  return GIT_SAFE_LONG_GLOBAL_FLAGS.has(String(tok ?? '').toLowerCase());
+}
 
 const WRAPPER_CMD_RE = /(?:^|[\s'"])(?:[^'"\s]*[\\/])?(?:fold-run|sober-run|run-wrapper)\.mjs(?:[\s'"]|$)/i;
 const SAFE_BG_TASK_ID_RE = /^[A-Za-z0-9_-]{4,128}\/task-[A-Za-z0-9_-]{1,32}$/;
@@ -474,8 +520,7 @@ function isReadOnlyRepoConfigShellCommand(commandLine) {
   if (headBase === 'git') {
     let idx = 1;
     while (idx < tokens.length && tokens[idx].startsWith('-')) {
-      const lowerFlag = tokens[idx].toLowerCase();
-      if (!GIT_SAFE_GLOBAL_FLAGS.has(lowerFlag)) {
+      if (!isSafeGitGlobalFlag(tokens[idx])) {
         return false;
       }
       idx += 1;
@@ -547,6 +592,643 @@ function markHasExecutedShellOrWrite(dataDir, convId) {
   }
 }
 
+function recordGitHistoryTouchedRepos(dataDir, convId, repoRoots) {
+  if (!convId || !isSafeKey(convId) || !Array.isArray(repoRoots) || repoRoots.length === 0) return;
+  const cleanRoots = [];
+  const seen = new Set();
+  for (const r of repoRoots) {
+    const key = normalizedRealRepoKey(r);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    cleanRoots.push(key);
+  }
+  if (cleanRoots.length === 0) return;
+  try {
+    const prevList = loadDispatchState(dataDir).conversations[convId]?.gitHistoryTouchedRepos || [];
+    const prevSet = new Set(prevList);
+    if (cleanRoots.every((r) => prevSet.has(r))) return;
+    updateDispatchState(dataDir, (state, stamp, makeEmpty) => {
+      const entry = state.conversations[convId] || makeEmpty();
+      const merged = [...(entry.gitHistoryTouchedRepos || [])];
+      for (const r of cleanRoots) {
+        if (!merged.includes(r)) merged.push(r);
+      }
+      entry.gitHistoryTouchedRepos = merged.slice(-16);
+      entry.updatedAt = stamp;
+      state.conversations[convId] = entry;
+    });
+  } catch {
+    // Best-effort git history attribution tracking
+  }
+}
+
+function isWindowsTrailingSlashBeforeQuote(str, quoteOpenIdx, backslashIdx) {
+  if (backslashIdx < 0 || str[backslashIdx] !== '\\' || str[backslashIdx + 1] !== '"') {
+    return false;
+  }
+  const inner = str.slice(quoteOpenIdx + 1, backslashIdx + 1);
+  if (!/^(?:[A-Za-z]:\\|\\\\)/.test(inner)) return false;
+  const nextCh = str[backslashIdx + 2];
+  return nextCh === undefined || /[\s;&|)}]/.test(nextCh);
+}
+
+function deobfuscateShellForGitMatch(raw) {
+  if (typeof raw !== 'string' || !raw) return '';
+  let s = raw;
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = s
+      .replace(/(^|[\s;&|({/])(["'])\2([A-Za-z0-9._-])/g, '$1$3')
+      .replace(/([A-Za-z0-9._-])(["'])([A-Za-z0-9._-]*)\2/g, '$1$3')
+      .replace(/(["'])([A-Za-z0-9._-]+)\1([A-Za-z0-9._-])/g, '$2$3');
+    if (next === s) break;
+    s = next;
+  }
+  return s.replace(/[^\s;&|(){}]+/g, (word) => {
+    // Preserve Windows drive/UNC paths untouched while decoding POSIX/PowerShell inline escapes
+    if (/^(?:[A-Za-z]:\\|\\\\)/.test(word)) return word;
+    const slashIdx = word.lastIndexOf('/');
+    if (slashIdx !== -1) {
+      const head = word.slice(0, slashIdx + 1);
+      const tail = word.slice(slashIdx + 1).replace(/[\\`](?=[A-Za-z])/g, '');
+      return `${head}${tail}`;
+    }
+    return word.replace(/[\\`](?=[A-Za-z])/g, '');
+  });
+}
+
+function splitShellCommandClauses(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  const clauses = [];
+  let start = 0;
+  let quote = '';
+  let quoteOpenIdx = -1;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < raw.length) {
+        if (raw[i + 1] === '"' && isWindowsTrailingSlashBeforeQuote(raw, quoteOpenIdx, i)) {
+          // Literal Windows path trailing backslash: let the next `"` close the quote
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = '';
+        quoteOpenIdx = -1;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      quoteOpenIdx = i;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth > 0) parenDepth -= 1;
+      continue;
+    }
+    if (ch === '{') {
+      const prevCh = i > 0 ? raw[i - 1] : '';
+      const nextCh = raw[i + 1] || '';
+      if ((!prevCh || /[\s;&|(]/.test(prevCh)) && (!nextCh || /[\s\r\n]/.test(nextCh))) {
+        braceDepth += 1;
+        continue;
+      }
+    }
+    if (ch === '}' && braceDepth > 0) {
+      braceDepth -= 1;
+      continue;
+    }
+    if (parenDepth > 0 || braceDepth > 0) continue;
+    if (ch === ';' || ch === '\n' || ch === '\r') {
+      const part = raw.slice(start, i).trim();
+      if (part) clauses.push(part);
+      start = i + 1;
+    } else if ((ch === '&' && raw[i + 1] === '&') || (ch === '|' && raw[i + 1] === '|')) {
+      const part = raw.slice(start, i).trim();
+      if (part) clauses.push(part);
+      i += 1;
+      start = i + 1;
+    } else if (ch === '|') {
+      const part = raw.slice(start, i).trim();
+      if (part) clauses.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = raw.slice(start).trim();
+  if (tail) clauses.push(tail);
+  return clauses;
+}
+
+const PURE_STDERR_REDIR_TOKEN_RE = /^(?:2>&1|1>&2|2>&2|2>(?:\/dev\/null|\$null|nul))$/i;
+
+function tokenizeClauseTolerant(clause) {
+  if (typeof clause !== 'string' || !clause.trim()) {
+    return { ok: false, tokens: [], envAssignments: [], hasFileRedirect: false, hasCommandSubst: false };
+  }
+  const rawTokenObjs = [];
+  let cur = '';
+  let hasTok = false;
+  let tokHasUnquotedRedir = false;
+  let quote = '';
+  let quoteOpenIdx = -1;
+  let hasFileRedirect = false;
+  let hasCommandSubst = false;
+
+  const pushCur = () => {
+    if (!hasTok) return;
+    rawTokenObjs.push({ value: cur, hasUnquotedRedir: tokHasUnquotedRedir });
+    cur = '';
+    hasTok = false;
+    tokHasUnquotedRedir = false;
+  };
+
+  for (let i = 0; i < clause.length; i += 1) {
+    const ch = clause[i];
+    if (quote) {
+      if (quote === '"' && ch === '$' && clause[i + 1] === '(') {
+        hasCommandSubst = true;
+      }
+      if (ch === '\\' && quote === '"' && i + 1 < clause.length) {
+        if (clause[i + 1] === '"' && isWindowsTrailingSlashBeforeQuote(clause, quoteOpenIdx, i)) {
+          cur += '\\';
+          continue;
+        }
+        const next = clause[i + 1];
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          cur += next;
+          i += 1;
+          continue;
+        }
+      }
+      if (ch === quote) {
+        quote = '';
+        quoteOpenIdx = -1;
+        continue;
+      }
+      cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      quoteOpenIdx = i;
+      hasTok = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      pushCur();
+      continue;
+    }
+    if (ch === '>' || ch === '<') {
+      tokHasUnquotedRedir = true;
+    }
+    if (ch === '$' && clause[i + 1] === '(') {
+      hasCommandSubst = true;
+    }
+    if (ch === '`') {
+      // Distinguish single-word PowerShell escape (``g`i`t``) from POSIX backtick command subst (`` `git commit` ``)
+      const next = clause[i + 1] || '';
+      const restOfWord = clause.slice(i + 1).split(/\s/, 1)[0] || '';
+      const hasClosingBacktickAfterSpace =
+        clause.indexOf('`', i + 1) > i + 1 + restOfWord.length;
+      if (/[A-Za-z]/.test(next) && !hasClosingBacktickAfterSpace) {
+        cur += next;
+        hasTok = true;
+        i += 1;
+        continue;
+      }
+      hasCommandSubst = true;
+      cur += ch;
+      hasTok = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < clause.length && /[A-Za-z]/.test(clause[i + 1])) {
+      // Unescape POSIX single/multi-letter escapes (`g\i\t`, `/usr/bin/g\it`) without corrupting Windows `C:\dir` paths
+      if (!cur.includes(':') && !cur.includes('\\')) {
+        cur += clause[i + 1];
+        hasTok = true;
+        i += 1;
+        continue;
+      }
+    }
+    cur += ch;
+    hasTok = true;
+  }
+  if (quote) {
+    return { ok: false, tokens: [], envAssignments: [], hasFileRedirect, hasCommandSubst };
+  }
+  pushCur();
+
+  // Filter pure stderr redirections (`2>&1`, `2>$null`, `2>/dev/null`, `2>nul`) & flag ANY other unquoted `>`/`<`
+  const cleanedTokens = [];
+  for (let i = 0; i < rawTokenObjs.length; i += 1) {
+    const obj = rawTokenObjs[i];
+    const tok = obj.value;
+    if (obj.hasUnquotedRedir) {
+      if (PURE_STDERR_REDIR_TOKEN_RE.test(tok)) {
+        continue;
+      }
+      if (
+        tok === '2>' &&
+        i + 1 < rawTokenObjs.length &&
+        !rawTokenObjs[i + 1].hasUnquotedRedir &&
+        /^(?:\/dev\/null|\$null|nul)$/i.test(rawTokenObjs[i + 1].value)
+      ) {
+        i += 1;
+        continue;
+      }
+      hasFileRedirect = true;
+      continue;
+    }
+    cleanedTokens.push(tok);
+  }
+
+  // Extract leading `KEY=VALUE` env assignments and skip PowerShell call operator `&`
+  const envAssignments = [];
+  let startIdx = 0;
+  while (startIdx < cleanedTokens.length) {
+    const tok = cleanedTokens[startIdx];
+    if (tok === '&' && startIdx === 0) {
+      startIdx += 1;
+      continue;
+    }
+    const envMatch = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(tok);
+    if (envMatch) {
+      envAssignments.push({ key: envMatch[1], value: envMatch[2] });
+      startIdx += 1;
+      continue;
+    }
+    break;
+  }
+
+  const tokens = cleanedTokens.slice(startIdx);
+  return {
+    ok: tokens.length > 0,
+    tokens,
+    envAssignments,
+    hasFileRedirect,
+    hasCommandSubst,
+  };
+}
+
+function extractSafeDirTargetFromTokens(tokens, startIdx = 1) {
+  let target = '';
+  for (let i = startIdx; i < tokens.length; i += 1) {
+    const t = String(tokens[i] ?? '');
+    const low = t.toLowerCase();
+    if (t === '--' || low === '-path' || low === '-literalpath') {
+      target = safeStr(tokens[i + 1]);
+      break;
+    }
+    if (t.startsWith('-')) continue;
+    target = safeStr(t);
+    break;
+  }
+  if (!target || /[$%`~]/.test(target) || /^[A-Za-z]{2,}:/.test(target)) return '';
+  return target;
+}
+
+function extractEmbeddedDirHints(text, runningCwd) {
+  const dirs = [];
+  const explicitGitDirs = [];
+  if (typeof text !== 'string' || !text) return { dirs, explicitGitDirs };
+  const re =
+    /(?:^|[\s;({])(?:(-C|--git-dir|--work-tree|GIT_DIR|GIT_WORK_TREE)(?:\s+|=)|(?:cd|set-location|sl|chdir|pushd)\s+(?:(?:--|-P|-L|-Path|-LiteralPath)\s+)*)(?:"([^"]+)"|'([^']+)'|([^\s;&|)'"]+))/gi;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const flag = safeStr(m[1]);
+    const rawDir = safeStr(m[2] || m[3] || m[4]);
+    if (!rawDir || /[$%`~]/.test(rawDir) || /^[A-Za-z]{2,}:/.test(rawDir)) continue;
+    const resolved = isAbsolute(rawDir) ? resolve(rawDir) : resolve(runningCwd, rawDir);
+    dirs.push(resolved);
+    if (flag === '-C' || flag.toLowerCase() === '--git-dir' || flag.toUpperCase() === 'GIT_DIR') {
+      explicitGitDirs.push(resolved);
+    }
+  }
+  return { dirs, explicitGitDirs };
+}
+
+function isSafeGitSubcommandTokens(sub, subArgs) {
+  if (GIT_HISTORY_INSPECT_SUBCOMMANDS.has(sub)) {
+    for (const arg of subArgs) {
+      if (!arg.startsWith('-')) {
+        if (sub === 'branch' || sub === 'tag' || sub === 'remote') return false;
+        continue;
+      }
+      const rawFlag = arg.split('=')[0];
+      const low = rawFlag.toLowerCase();
+      if (SHELL_WRITE_OR_MUTATE_FLAGS.has(low) || rawFlag === '-c' || rawFlag.startsWith('-c')) {
+        return false;
+      }
+      if (!rawFlag.startsWith('--') && /^-[A-Za-z]{2,}$/.test(rawFlag)) {
+        const letters = rawFlag.slice(1).toLowerCase();
+        if (letters.includes('o') || letters.includes('w') || letters.includes('i')) {
+          return false;
+        }
+      }
+      if (
+        (sub === 'branch' || sub === 'tag' || sub === 'remote') &&
+        ['-d', '--delete', '-m', '--move', '-c', '--copy', '-f', '--force'].includes(low)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (GIT_HISTORY_INDEX_SUBCOMMANDS.has(sub)) {
+    return true;
+  }
+  if (sub === 'fetch') {
+    for (const arg of subArgs) {
+      const low = arg.split('=')[0].toLowerCase();
+      if (
+        low === '-u' ||
+        low === '--update-head-ok' ||
+        low === '--upload-pack' ||
+        low === '--exec' ||
+        arg.includes(':')
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (sub === 'push') {
+    for (const arg of subArgs) {
+      const low = arg.split('=')[0].toLowerCase();
+      if (low === '--receive-pack' || low === '--exec') {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Identify local Git repositories whose commit/ref history could be mutated by `commandLine`.
+ * Strictly ignores read-only inspection commands (`git status/diff/log`, including stderr
+ * redirections & `GIT_PAGER=cat`), remote `ssh` calls without local-exec options, and benign
+ * search/print commands (`rg`, `echo`), while failing closed on unknown Git global flags,
+ * `--work-tree`/`--git-dir`, obfuscated `g\it`/`g"i"t`/``g`it``, subshells, and brace groups.
+ */
+function extractGitHistoryMutationRepoRoots(commandLine, baseCwd) {
+  const raw = safeStr(commandLine);
+  if (!raw) return [];
+  if (isStrictlyReadOnlyInspectCommand(raw)) return [];
+  const deobfRaw = deobfuscateShellForGitMatch(raw);
+  if (!GIT_OR_DOTGIT_MENTION_RE.test(raw) && !GIT_OR_DOTGIT_MENTION_RE.test(deobfRaw)) return [];
+
+  let runningCwd = safeStr(baseCwd) ? resolve(baseCwd) : process.cwd();
+  const dirStack = [];
+  const candidateDirs = [];
+
+  const stripTrailingGroupRedirs = (text) =>
+    text.replace(/(?:\s*(?:[0-9]*>>?|<)\s*(?:&\d+|"[^"]*"|'[^']*'|[^\s;&|)]+))+$/g, '').trim();
+  const safeGroupRedirRe = /^(?:\s*(?:2>&1|1>&2|2>&2|[0-9]*>>?\s*(?:\/dev\/null|\$null|nul)))+$/i;
+
+  const inspectTrailingGroupRedirs = (trailingRedirs) => {
+    if (!trailingRedirs || safeGroupRedirRe.test(trailingRedirs) || !trailingRedirs.includes('>')) {
+      return;
+    }
+    candidateDirs.push(runningCwd);
+    const targetRe = /[0-9]*>>?\s*(?:"([^"]+)"|'([^']+)'|([^\s;&|)]+))/g;
+    let tm;
+    while ((tm = targetRe.exec(trailingRedirs)) !== null) {
+      const target = safeStr(tm[1] || tm[2] || tm[3]);
+      if (!target || target.startsWith('&')) continue;
+      const dotGitIdx = target.search(/(?:^|[\\/])\.git(?:[\\/]|$)/i);
+      if (dotGitIdx !== -1) {
+        const prefix = target.slice(0, dotGitIdx).replace(/[\\/]+$/, '');
+        const resolved = prefix
+          ? isAbsolute(prefix)
+            ? resolve(prefix)
+            : resolve(runningCwd, prefix)
+          : runningCwd;
+        candidateDirs.push(resolved);
+      }
+    }
+  };
+
+  const inspectClause = (clauseRaw, depth = 0) => {
+    const clause = safeStr(clauseRaw);
+    if (!clause || depth > 4) return;
+    const groupTarget = stripTrailingGroupRedirs(clause);
+    const trailingRedirs = groupTarget.length < clause.length ? clause.slice(groupTarget.length).trim() : '';
+    if (groupTarget.startsWith('(') && groupTarget.endsWith(')') && groupTarget.length > 2) {
+      inspectTrailingGroupRedirs(trailingRedirs);
+      const savedCwd = runningCwd;
+      const savedStackLen = dirStack.length;
+      const innerClauses = splitShellCommandClauses(groupTarget.slice(1, -1));
+      if (innerClauses.length > 0) {
+        for (const sub of innerClauses) inspectClause(sub, depth + 1);
+        runningCwd = savedCwd;
+        dirStack.length = savedStackLen;
+        return;
+      }
+    }
+    if (
+      groupTarget.startsWith('{') &&
+      groupTarget.endsWith('}') &&
+      groupTarget.length > 2 &&
+      /^\{\s/.test(groupTarget)
+    ) {
+      inspectTrailingGroupRedirs(trailingRedirs);
+      const innerClauses = splitShellCommandClauses(groupTarget.slice(1, -1));
+      if (innerClauses.length > 0) {
+        for (const sub of innerClauses) inspectClause(sub, depth + 1);
+        return;
+      }
+    }
+
+    const parsed = tokenizeClauseTolerant(clause);
+    if (parsed.ok && parsed.tokens.length > 0) {
+      const tokens = parsed.tokens;
+      const envGitDirs = [];
+      const envWorkTrees = [];
+      for (const envItem of parsed.envAssignments) {
+        const k = envItem.key.toUpperCase();
+        const v = safeStr(envItem.value);
+        if (!v || /[$%`~]/.test(v)) continue;
+        if (k === 'GIT_DIR') {
+          envGitDirs.push(isAbsolute(v) ? resolve(v) : resolve(runningCwd, v));
+        } else if (k === 'GIT_WORK_TREE') {
+          envWorkTrees.push(isAbsolute(v) ? resolve(v) : resolve(runningCwd, v));
+        }
+      }
+
+      const headBase = (String(tokens[0] ?? '').replace(/\\/g, '/').split('/').pop() || '')
+        .toLowerCase()
+        .replace(/\.(?:exe|cmd|bat)$/, '');
+
+      if (CD_SYNC_HEADS.has(headBase)) {
+        const dirArg = extractSafeDirTargetFromTokens(tokens, 1);
+        if (dirArg) {
+          if (headBase === 'pushd') dirStack.push(runningCwd);
+          runningCwd = isAbsolute(dirArg) ? resolve(dirArg) : resolve(runningCwd, dirArg);
+        }
+        return;
+      }
+      if (headBase === 'popd') {
+        if (dirStack.length > 0) runningCwd = dirStack.pop();
+        return;
+      }
+      if (REMOTE_SHELL_HEADS.has(headBase)) {
+        const hasLocalExecOption = tokens.slice(1).some((arg, i, arr) => {
+          if (REMOTE_SHELL_LOCAL_EXEC_RE.test(arg)) return true;
+          if (
+            arg === '-F' ||
+            arg === '-S' ||
+            arg === '-J' ||
+            arg.startsWith('-F') ||
+            arg.startsWith('-S') ||
+            arg.startsWith('-J')
+          ) {
+            return true;
+          }
+          if (arg === '-o' && i + 1 < arr.length && REMOTE_SHELL_LOCAL_EXEC_RE.test(arr[i + 1])) return true;
+          return false;
+        });
+        if (!hasLocalExecOption && !parsed.hasFileRedirect && !parsed.hasCommandSubst) {
+          return;
+        }
+        candidateDirs.push(runningCwd);
+        return;
+      }
+      if (SHELL_BENIGN_OUTPUT_HEADS.has(headBase) && !parsed.hasFileRedirect && !parsed.hasCommandSubst) {
+        return;
+      }
+      if (headBase === 'git') {
+        let gitTargetDir = runningCwd;
+        let sawUnknownOrConfigFlag = false;
+        const explicitGitDirs = [...envGitDirs];
+        const explicitWorkTrees = [...envWorkTrees];
+        let idx = 1;
+        while (idx < tokens.length && tokens[idx].startsWith('-')) {
+          const tok = tokens[idx];
+          if (tok === '-C' && idx + 1 < tokens.length) {
+            const dirArg = safeStr(tokens[idx + 1]);
+            if (dirArg && !/[$%`~]/.test(dirArg)) {
+              gitTargetDir = isAbsolute(dirArg) ? resolve(dirArg) : resolve(gitTargetDir, dirArg);
+            }
+            idx += 2;
+            continue;
+          }
+          if (tok.startsWith('-C') && tok.length > 2) {
+            const dirArg = safeStr(tok.slice(2));
+            if (dirArg && !/[$%`~]/.test(dirArg)) {
+              gitTargetDir = isAbsolute(dirArg) ? resolve(dirArg) : resolve(gitTargetDir, dirArg);
+            }
+            idx += 1;
+            continue;
+          }
+          if (tok === '--git-dir' && idx + 1 < tokens.length) {
+            const dirArg = safeStr(tokens[idx + 1]);
+            if (dirArg && !/[$%`~]/.test(dirArg)) {
+              explicitGitDirs.push(isAbsolute(dirArg) ? resolve(dirArg) : resolve(gitTargetDir, dirArg));
+            }
+            idx += 2;
+            continue;
+          }
+          if (tok.startsWith('--git-dir=')) {
+            const dirArg = safeStr(tok.slice(10));
+            if (dirArg && !/[$%`~]/.test(dirArg)) {
+              explicitGitDirs.push(isAbsolute(dirArg) ? resolve(dirArg) : resolve(gitTargetDir, dirArg));
+            }
+            idx += 1;
+            continue;
+          }
+          if (tok === '--work-tree' && idx + 1 < tokens.length) {
+            const dirArg = safeStr(tokens[idx + 1]);
+            if (dirArg && !/[$%`~]/.test(dirArg)) {
+              explicitWorkTrees.push(isAbsolute(dirArg) ? resolve(dirArg) : resolve(gitTargetDir, dirArg));
+            }
+            idx += 2;
+            continue;
+          }
+          if (tok.startsWith('--work-tree=')) {
+            const dirArg = safeStr(tok.slice(12));
+            if (dirArg && !/[$%`~]/.test(dirArg)) {
+              explicitWorkTrees.push(isAbsolute(dirArg) ? resolve(dirArg) : resolve(gitTargetDir, dirArg));
+            }
+            idx += 1;
+            continue;
+          }
+          if (isSafeGitGlobalFlag(tok)) {
+            idx += 1;
+            continue;
+          }
+          // Strict fail-closed whitelist: any other global flag (`-c`, `--namespace`, `--exec-path=...`,
+          // `--attr-source`, `--config-env`, `-p`, etc.) immediately attributes this repository.
+          sawUnknownOrConfigFlag = true;
+          break;
+        }
+        const sub = !sawUnknownOrConfigFlag && idx < tokens.length ? String(tokens[idx] ?? '').toLowerCase() : '';
+        const subArgs = !sawUnknownOrConfigFlag && idx < tokens.length ? tokens.slice(idx + 1) : [];
+        if (
+          !sawUnknownOrConfigFlag &&
+          !parsed.hasFileRedirect &&
+          !parsed.hasCommandSubst &&
+          sub &&
+          isSafeGitSubcommandTokens(sub, subArgs)
+        ) {
+          return;
+        }
+        // Only omit `gitTargetDir` when an explicit `--git-dir` / `GIT_DIR` overrides repository discovery.
+        // Passing only `--work-tree=<empty>` still discovers `.git` from `gitTargetDir`!
+        if (explicitGitDirs.length > 0) {
+          candidateDirs.push(...explicitGitDirs, ...explicitWorkTrees);
+        } else {
+          candidateDirs.push(gitTargetDir, ...explicitWorkTrees);
+        }
+        return;
+      }
+
+      const clauseDeobf = deobfuscateShellForGitMatch(clause);
+      if (GIT_OR_DOTGIT_MENTION_RE.test(clause) || GIT_OR_DOTGIT_MENTION_RE.test(clauseDeobf)) {
+        const hints = extractEmbeddedDirHints(clause, runningCwd);
+        candidateDirs.push(runningCwd, ...envGitDirs, ...envWorkTrees, ...hints.dirs);
+      }
+      return;
+    }
+
+    const clauseDeobf = deobfuscateShellForGitMatch(clause);
+    if (GIT_OR_DOTGIT_MENTION_RE.test(clause) || GIT_OR_DOTGIT_MENTION_RE.test(clauseDeobf)) {
+      const hints = extractEmbeddedDirHints(clause, runningCwd);
+      if (/^\s*(?:&\s*)?(?:[^\s]*[\\/])?git(?:\.exe)?\b/i.test(clauseDeobf) && hints.explicitGitDirs.length > 0) {
+        candidateDirs.push(...hints.dirs);
+      } else {
+        candidateDirs.push(runningCwd, ...hints.dirs);
+      }
+    }
+  };
+
+  for (const clause of splitShellCommandClauses(raw)) {
+    inspectClause(clause, 0);
+  }
+
+  const resolvedRepos = [];
+  const seen = new Set();
+  for (const dir of candidateDirs) {
+    if (!dir) continue;
+    const probe = basename(dir).toLowerCase() === '.git' ? dirname(dir) : dir;
+    const repoRoot = getGitRepoRootSync(probe);
+    if (!repoRoot) continue;
+    const key = normalizedRealRepoKey(repoRoot);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    resolvedRepos.push(repoRoot);
+  }
+  return resolvedRepos;
+}
+
 function isStrictlyReadOnlyInspectCommand(commandLine) {
   const raw = safeStr(commandLine);
   if (!raw) return false;
@@ -572,9 +1254,8 @@ function isStrictlyReadOnlyInspectCommand(commandLine) {
         continue;
       }
       const rawFlagName = tok.split('=')[0];
-      const lowerFlag = rawFlagName.toLowerCase();
       if (rawFlagName === '-c' || rawFlagName.startsWith('-c')) return false;
-      if (!GIT_SAFE_GLOBAL_FLAGS.has(lowerFlag)) return false;
+      if (!isSafeGitGlobalFlag(rawFlagName)) return false;
       idx += 1;
     }
     if (idx >= tokens.length) return false;
@@ -705,7 +1386,7 @@ function parseSingleGitSyncClause(clause, baseCwd) {
     ) {
       return null;
     }
-    if (GIT_SAFE_GLOBAL_FLAGS.has(flagName)) {
+    if (isSafeGitGlobalFlag(rawFlag)) {
       idx += 1;
       continue;
     }
@@ -877,18 +1558,18 @@ function hasSessionIntroducedDirtyInRepo(dirty, convState, baselineSnaps, baseCw
 }
 
 function recordPendingCleanGitSync(dataDir, convId, syncDir) {
-  if (!convId || !syncDir || !isSafeKey(convId)) return;
+  if (!convId || !syncDir || !isSafeKey(convId)) return false;
   try {
     // Always invalidate any stale prior token before deciding whether to arm a new one
     clearPendingCleanGitSync(dataDir, convId);
     // Once a session has executed any mutating shell command or write tool, never allow
     // baseline HEAD refreshes (blocks `git update-ref` / `git remote add fake .` laundering).
     if (loadDispatchState(dataDir).conversations[convId]?.hasExecutedShellOrWrite === true) {
-      return;
+      return false;
     }
     ensureRepoBaselineAnchored(dataDir, convId, syncDir);
     const dirty = getWorkspaceDirtyStateSync(syncDir);
-    if (!dirty?.isGitRepo || !dirty.repoRoot || !dirty.headSha) return;
+    if (!dirty?.isGitRepo || !dirty.repoRoot || !dirty.headSha) return false;
 
     const convState = getConversationRuntime(dataDir, convId);
     const baselineSnaps = loadRepoBaselineSnapshots(dataDir, convId);
@@ -898,8 +1579,8 @@ function recordPendingCleanGitSync(dataDir, convId, syncDir) {
     const baseHead = Object.entries(convState?.baselineHeadByRepo || {}).find(
       ([k]) => normalizedRealRepoKey(k) === repoKey,
     )?.[1];
-    if (!baseHead || !shasEqual(baseHead, dirty.headSha)) return;
-    if (hasSessionIntroducedDirtyInRepo(dirty, convState, baselineSnaps, syncDir)) return;
+    if (!baseHead || !shasEqual(baseHead, dirty.headSha)) return false;
+    if (hasSessionIntroducedDirtyInRepo(dirty, convState, baselineSnaps, syncDir)) return false;
 
     updateDispatchState(dataDir, (state, stamp, makeEmpty) => {
       const entry = state.conversations[convId] || makeEmpty();
@@ -911,53 +1592,93 @@ function recordPendingCleanGitSync(dataDir, convId, syncDir) {
       entry.updatedAt = stamp;
       state.conversations[convId] = entry;
     });
+    return true;
   } catch {
     // Best-effort clean sync pre-check
+    return false;
   }
 }
 
 function finalizePendingCleanGitSync(dataDir, convId, syncDir, failedCmd) {
-  if (!convId || !isSafeKey(convId)) return;
+  if (!convId || !isSafeKey(convId)) return false;
   try {
     const convDisp = loadDispatchState(dataDir).conversations[convId] || null;
     const prev = convDisp?.pendingGitSync || null;
-    if (!prev) return;
+    if (!prev) return false;
 
     clearPendingCleanGitSync(dataDir, convId);
 
-    if (failedCmd || !syncDir) return;
-    if (convDisp?.hasExecutedShellOrWrite === true) return;
+    if (failedCmd || !syncDir) return false;
+    if (convDisp?.hasExecutedShellOrWrite === true) return false;
     // Reject stale tokens (> 10 minutes old)
-    if (prev.tsMs > 0 && Date.now() - prev.tsMs > 10 * 60 * 1000) return;
+    if (prev.tsMs > 0 && Date.now() - prev.tsMs > 10 * 60 * 1000) return false;
 
     const postDirty = getWorkspaceDirtyStateSync(syncDir);
-    if (!postDirty?.isGitRepo || !postDirty.repoRoot || !postDirty.headSha) return;
+    if (!postDirty?.isGitRepo || !postDirty.repoRoot || !postDirty.headSha) return false;
 
     const prevKey = normalizedRealRepoKey(prev.repoRoot);
     const postKey = normalizedRealRepoKey(postDirty.repoRoot);
-    if (!prevKey || prevKey !== postKey) return;
-    if (shasEqual(prev.preHeadSha, postDirty.headSha)) return;
+    if (!prevKey || prevKey !== postKey) return false;
+    // If HEAD did not move (e.g. already up-to-date clean `git pull`), treat as clean no-op sync
+    if (shasEqual(prev.preHeadSha, postDirty.headSha)) return true;
 
     const convState = getConversationRuntime(dataDir, convId);
     const baseHead = Object.entries(convState?.baselineHeadByRepo || {}).find(
       ([k]) => normalizedRealRepoKey(k) === postKey,
     )?.[1];
-    if (!baseHead || !shasEqual(baseHead, prev.preHeadSha)) return;
+    if (!baseHead || !shasEqual(baseHead, prev.preHeadSha)) return false;
 
     // Require HEAD to point at a real remote-tracking ref (`refs/remotes/*`) so local
     // cheat-branch commits can NEVER launder `baselineHeadByRepo`, and refuse if the
     // session edited files in this repo or introduced new dirty files during sync.
-    if (!isHeadAtRemoteTrackingRefSync(postDirty.repoRoot)) return;
+    if (!isHeadAtRemoteTrackingRefSync(postDirty.repoRoot)) return false;
     const baselineSnaps = loadRepoBaselineSnapshots(dataDir, convId);
     if (hasSessionIntroducedDirtyInRepo(postDirty, convState, baselineSnaps, postDirty.repoRoot)) {
-      return;
+      return false;
     }
 
     // Advance ONLY `baselineHeadByRepo` to the remote-tracked HEAD (never fold
     // post-sync untracked/dirty files into `baselineDirtyByRepo`).
     recordRepoBaselineHead(dataDir, convId, postDirty.repoRoot, postDirty.headSha, { force: true });
+    return true;
   } catch {
     // Best-effort sync refresh
+    return false;
+  }
+}
+
+function pruneStaleFileHashRingEntriesOnDisk(dataDir, convId) {
+  if (!convId || !isSafeKey(convId)) return;
+  try {
+    const conv = getConversationRuntime(dataDir, convId);
+    const ring = conv?.fileHashRing && typeof conv.fileHashRing === 'object' ? conv.fileHashRing : null;
+    if (!ring) return;
+    const staleKeys = [];
+    for (const [fileKey, hashes] of Object.entries(ring)) {
+      if (!Array.isArray(hashes) || hashes.length === 0) {
+        staleKeys.push(fileKey);
+        continue;
+      }
+      const latestHash = safeStr(hashes[hashes.length - 1]).toLowerCase();
+      if (!latestHash || !isNotSymlink(fileKey)) {
+        staleKeys.push(fileKey);
+        continue;
+      }
+      const st = safeStat(fileKey);
+      if (!st || !st.isFile() || st.size > 256 * 1024) {
+        staleKeys.push(fileKey);
+        continue;
+      }
+      const liveHash = createHash('sha256').update(readFileSync(fileKey)).digest('hex').slice(0, 16);
+      if (liveHash !== latestHash) {
+        staleKeys.push(fileKey);
+      }
+    }
+    if (staleKeys.length > 0) {
+      pruneConversationFileHashRing(dataDir, convId, { dropFileKeys: staleKeys });
+    }
+  } catch {
+    // Best-effort stale hash pruning
   }
 }
 
@@ -1039,14 +1760,23 @@ function handlePreTool(adapter, norm, config, dataDir) {
       }
     }
     const syncDir = extractGitSyncTargetDir(norm.commandLine, baseCwd);
-    if (syncDir) {
-      recordPendingCleanGitSync(dataDir, convId, syncDir);
-    } else if (
-      !isStrictlyReadOnlyInspectCommand(norm.commandLine) &&
-      !evaluateCommandAllowlist(norm.commandLine).allowed
-    ) {
-      // Mark mutation upfront in PreToolUse to eliminate parallel-tool TOCTOU windows
-      markHasExecutedShellOrWrite(dataDir, convId);
+    const armedCleanSync = syncDir ? recordPendingCleanGitSync(dataDir, convId, syncDir) : false;
+    if (!armedCleanSync) {
+      const gitMutatedRepos = extractGitHistoryMutationRepoRoots(norm.commandLine, baseCwd);
+      if (gitMutatedRepos.length > 0) {
+        for (const repoRoot of gitMutatedRepos) {
+          ensureRepoBaselineAnchored(dataDir, convId, repoRoot);
+        }
+        recordGitHistoryTouchedRepos(dataDir, convId, gitMutatedRepos);
+      }
+      if (
+        !syncDir &&
+        !isStrictlyReadOnlyInspectCommand(norm.commandLine) &&
+        !evaluateCommandAllowlist(norm.commandLine).allowed
+      ) {
+        // Mark mutation upfront in PreToolUse to eliminate parallel-tool TOCTOU windows
+        markHasExecutedShellOrWrite(dataDir, convId);
+      }
     }
   }
   if (convId && isWriteToolInvocation(norm) && norm.filePath) {
@@ -1055,7 +1785,9 @@ function handlePreTool(adapter, norm, config, dataDir) {
       : baseCwd
         ? resolve(baseCwd, norm.filePath)
         : resolve(norm.filePath);
-    ensureRepoBaselineAnchored(dataDir, convId, absTarget);
+    if (isCodeFilePath(absTarget)) {
+      ensureRepoBaselineAnchored(dataDir, convId, absTarget);
+    }
     markHasExecutedShellOrWrite(dataDir, convId);
   }
 
@@ -1118,9 +1850,21 @@ function handlePostTool(adapter, norm, config, dataDir) {
       markHasExecutedShellOrWrite(dataDir, convId);
     }
     if (convId && isCodeFilePath(absFile)) {
+      let fileHash = '';
+      try {
+        if (isNotSymlink(absFile)) {
+          const st = safeStat(absFile);
+          if (st && st.isFile() && st.size <= 256 * 1024) {
+            fileHash = createHash('sha256').update(readFileSync(absFile)).digest('hex').slice(0, 16);
+          }
+        }
+      } catch {
+        // Best-effort content hash capture
+      }
       recordCodeEditEvent(dataDir, convId, absFile, {
         cwd: baseCwd,
         isSubagent: false,
+        fileHash,
       });
       ensureRepoBaselineAnchored(dataDir, convId, absFile);
     }
@@ -1179,6 +1923,7 @@ function handlePostTool(adapter, norm, config, dataDir) {
 
     const convState = convId ? getConversationRuntime(dataDir, convId) : null;
     const baselineDirtyByRepo = convId ? loadRepoBaselineSnapshots(dataDir, convId) : null;
+    const siblingFileHashes = convId ? getSiblingSessionFileHashes(dataDir, convId) : null;
     const projectRoot = resolveProjectRootForFiles(convState?.editedFiles || [], baseCwd);
     const projectConfig = loadProjectGateConfig(projectRoot);
 
@@ -1191,6 +1936,7 @@ function handlePostTool(adapter, norm, config, dataDir) {
       cwd: baseCwd,
       editedFiles: convState?.editedFiles || [],
       baselineDirtyByRepo,
+      siblingFileHashes,
       projectConfig,
       runAntiCheat: config.antiCheatEnabled !== false,
       antiCheatOptions: {
@@ -1207,6 +1953,7 @@ function handlePostTool(adapter, norm, config, dataDir) {
           baseCwd,
           null,
           baselineDirtyByRepo,
+          { siblingFileHashes },
         );
         recordVerificationResult(dataDir, convId, {
           passed: true,
@@ -1235,6 +1982,7 @@ function handlePostTool(adapter, norm, config, dataDir) {
                 baseCwd,
                 null,
                 baselineDirtyByRepo,
+                { siblingFileHashes },
               );
               const knownTxPath = safeStr(norm.transcriptPath || prevConvDisp?.transcriptPath);
               const txStat =
@@ -1317,13 +2065,25 @@ function handlePostTool(adapter, norm, config, dataDir) {
     const failedCmd = norm.hasExplicitError || (norm.exitCode !== null && norm.exitCode !== 0);
     if (convId) {
       const syncTargetDir = extractGitSyncTargetDir(norm.commandLine, baseCwd);
+      let finalizedCleanSync = false;
       if (syncTargetDir) {
-        finalizePendingCleanGitSync(dataDir, convId, syncTargetDir, failedCmd);
+        finalizedCleanSync = finalizePendingCleanGitSync(dataDir, convId, syncTargetDir, failedCmd);
       } else {
         clearPendingCleanGitSync(dataDir, convId);
         if (!isStrictlyReadOnlyInspectCommand(norm.commandLine) && !outcome.isVerification) {
           markHasExecutedShellOrWrite(dataDir, convId);
         }
+      }
+      if (!finalizedCleanSync) {
+        const postGitMutatedRepos = extractGitHistoryMutationRepoRoots(norm.commandLine, baseCwd);
+        if (postGitMutatedRepos.length > 0) {
+          recordGitHistoryTouchedRepos(dataDir, convId, postGitMutatedRepos);
+        }
+      }
+      // Evict reverted/modified `fileHashRing` entries immediately after non-read-only commands
+      // so reverted sibling hashes can never linger and shield another session's shell edits.
+      if (!isStrictlyReadOnlyInspectCommand(norm.commandLine) && !outcome.isVerification) {
+        pruneStaleFileHashRingEntriesOnDisk(dataDir, convId);
       }
     }
     if (failedCmd && convId && config.loopGuardEnabled !== false) {
@@ -2061,6 +2821,7 @@ function reconcileAntigravityBackgroundVerifications(
       if (comp.status !== 'finished') continue;
 
       const convNow = getConversationRuntime(dataDir, convId);
+      const siblingFileHashes = getSiblingSessionFileHashes(dataDir, convId);
       const liveCwd = pending.cwd || norm.cwd || norm.workspacePath || convNow?.cwd || '';
       const liveProjectRoot = resolveProjectRootForFiles(convNow?.editedFiles || [], liveCwd);
       const projectConfig = loadProjectGateConfig(liveProjectRoot);
@@ -2077,6 +2838,7 @@ function reconcileAntigravityBackgroundVerifications(
         cwd: liveCwd,
         editedFiles: convNow?.editedFiles || [],
         baselineDirtyByRepo,
+        siblingFileHashes,
         projectConfig,
         runAntiCheat: config.antiCheatEnabled !== false,
         antiCheatOptions: {
@@ -2094,6 +2856,7 @@ function reconcileAntigravityBackgroundVerifications(
           liveCwd,
           null,
           baselineDirtyByRepo,
+          { siblingFileHashes },
         );
         const liveWriteSeq = Number(convNow?.lastWriteSeq || 0);
         const sameProjectRoot =
@@ -2179,7 +2942,13 @@ function handleStop(adapter, norm, config, dataDir) {
   );
 
   const convState = convId ? getConversationRuntime(dataDir, convId) : null;
+  const siblingFileHashes = convId ? getSiblingSessionFileHashes(dataDir, convId) : null;
   const lastAssistantText = extractLastAssistantText(norm);
+
+  const touchedReposForStop = [...(convDispatch?.gitHistoryTouchedRepos || [])];
+  if (convDispatch?.pendingGitSync?.repoRoot) {
+    touchedReposForStop.push(convDispatch.pendingGitSync.repoRoot);
+  }
 
   // 2. Evaluate anti-fake-green Stop verification gate FIRST
   const verdict = evaluateStopGate({
@@ -2187,6 +2956,8 @@ function handleStop(adapter, norm, config, dataDir) {
     config,
     convState,
     baselineDirtyByRepo,
+    siblingFileHashes,
+    gitHistoryTouchedRepos: touchedReposForStop,
     cwd: norm.cwd,
     workspacePath: norm.workspacePath,
     isSubagent: norm.isSubagent,
@@ -2224,8 +2995,8 @@ function handleStop(adapter, norm, config, dataDir) {
     };
   }
 
-  // 2b. Non-blocking Stop warning (`anti-cheat-only` mode on Antigravity):
-  // never force-continue or swallow the agent's reply; queue a one-time 0-token reminder per fingerprint.
+  // 2b. Non-blocking Stop warning (`advisory` or `anti-cheat-only` mode):
+  // never force-continue or repeat/swallow the agent's reply; queue a one-time 0-token reminder per fingerprint.
   if (verdict.action === 'warn') {
     if (convId) {
       recordStopDecision(dataDir, convId, {
@@ -2238,7 +3009,10 @@ function handleStop(adapter, norm, config, dataDir) {
         verdict.warningMarkdown
       ) {
         enqueueFeedback(dataDir, convId, {
-          kind: 'unverified_warn',
+          kind:
+            verdict.reasonCode === 'warn_anti_cheat_violation'
+              ? 'anti_cheat_warn'
+              : 'unverified_warn',
           markdown: verdict.warningMarkdown,
         });
       }
@@ -2251,9 +3025,26 @@ function handleStop(adapter, norm, config, dataDir) {
     return { action: 'allow' };
   }
 
-  // 3. Stop allowed -> record allow and perform incremental cold session shard sync
+  // 3. Stop allowed -> record allow, clear stale anti-cheat dedupe ONLY after an actual clean scan,
+  //    prune clean/reverted fileHashRing entries, and perform incremental cold shard sync
   if (convId) {
-    recordStopDecision(dataDir, convId, { action: 'allow' });
+    const cleanScannedAllowReasons = new Set([
+      'no_code_changes',
+      'verified_fresh',
+      'honest_blocked_or_question',
+    ]);
+    const shouldClearAntiCheatNudge =
+      (!verdict.antiCheatFindings || verdict.antiCheatFindings.length === 0) &&
+      cleanScannedAllowReasons.has(verdict.reasonCode);
+    recordStopDecision(dataDir, convId, {
+      action: 'allow',
+      clearAntiCheatNudge: shouldClearAntiCheatNudge,
+    });
+    if (verdict.reasonCode === 'no_code_changes') {
+      pruneConversationFileHashRing(dataDir, convId, { keepAbsPaths: [] });
+    } else if (verdict.reasonCode === 'verified_fresh') {
+      pruneConversationFileHashRing(dataDir, convId, { keepAbsPaths: verdict.codeFiles || [] });
+    }
     try {
       syncColdSessionShard(adapter, norm, convState, verdict, lastAssistantText, dataDir);
     } catch {

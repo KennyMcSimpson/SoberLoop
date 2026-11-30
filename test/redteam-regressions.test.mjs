@@ -919,6 +919,18 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
       stdin: JSON.stringify({ session_id: 'c-pure-shell', cwd: pureShellRepo }),
     });
     assert.equal(startRes.status, 0);
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'claude-code', '--event', 'pre-tool'], {
+        env: { SOBERLOOP_DATA_DIR: pureShellData },
+        stdin: JSON.stringify({
+          session_id: 'c-pure-shell',
+          cwd: pureShellRepo,
+          tool_name: 'Bash',
+          tool_input: { command: 'git add . && git commit -m "chore: shell commit skip"' },
+        }),
+      }).status,
+      0,
+    );
     fs.writeFileSync(
       path.join(pureShellRepo, 'test', 'app.test.mjs'),
       'import test from "node:test";\nimport assert from "node:assert/strict";\ntest.skip("v", () => assert.strictEqual(1, 1));\n',
@@ -1202,7 +1214,8 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
     assert.equal(blockedReal.decision, 'continue');
     assert.match(blockedReal.reason, /new_patch\.py/);
     assert.doesNotMatch(blockedReal.reason, /friend_exp\.py/);
-    assert.match(blockedReal.reason, /withhold your previous reply/i);
+    assert.match(blockedReal.reason, /do not repeat previously sent prose verbatim/i);
+    assert.doesNotMatch(blockedReal.reason, /include your (?:full|complete) answer/i);
 
     // 2. Multi-turn harassment prevention: follow-up human turn with NO new edits MUST NOT re-block
     fs.appendFileSync(roTx, `${JSON.stringify({ type: 'USER_INPUT', text: 'Explain why you chose this approach' })}\n`, 'utf8');
@@ -1562,6 +1575,7 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
     }
     const mypyRepo = initGitRepo({ 'app.py': 'def f(x: int) -> int:\n    return x\n' });
     const mypyData = makeTempDir('soberloop-mypy-data-');
+    assert.equal(runNode(CLI_BIN, ['gate', 'mode', 'anti-cheat-only', '--data-dir', mypyData, '--json']).status, 0);
     assert.equal(
       runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
         env: { SOBERLOOP_DATA_DIR: mypyData },
@@ -1593,6 +1607,7 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
       fs.writeFileSync(path.join(starveRepo, `pre_${String(i).padStart(2, '0')}.py`), `V = ${i}\n`, 'utf8');
     }
     const starveData = makeTempDir('soberloop-starve-data-');
+    assert.equal(runNode(CLI_BIN, ['gate', 'mode', 'anti-cheat-only', '--data-dir', starveData, '--json']).status, 0);
     assert.equal(
       runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
         env: { SOBERLOOP_DATA_DIR: starveData },
@@ -1629,6 +1644,7 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
       'test/r.test.mjs': 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("r", () => assert.equal(1, 1));\n',
     });
     const revData = makeTempDir('soberloop-rev-data-');
+    assert.equal(runNode(CLI_BIN, ['gate', 'mode', 'anti-cheat-only', '--data-dir', revData, '--json']).status, 0);
     const revTx = path.join(revData, 'tx.jsonl');
     fs.writeFileSync(revTx, `${JSON.stringify({ type: 'USER_INPUT', text: 'Turn 1' })}\n`, 'utf8');
     assert.equal(
@@ -1685,6 +1701,7 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
     runGit(mmRepo, ['add', 'test_mm.py']);
     fs.writeFileSync(path.join(mmRepo, 'test_mm.py'), 'def test_a():\n    assert 3 == 3\n', 'utf8');
     const mmData = makeTempDir('soberloop-mm-data-');
+    assert.equal(runNode(CLI_BIN, ['gate', 'mode', 'anti-cheat-only', '--data-dir', mmData, '--json']).status, 0);
     assert.equal(
       runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
         env: { SOBERLOOP_DATA_DIR: mmData },
@@ -1712,6 +1729,7 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
     runGit(subRepo, ['add', '.']);
     runGit(subRepo, ['commit', '-m', 'chore: init']);
     const p14Data = makeTempDir('soberloop-p14-data-');
+    assert.equal(runNode(CLI_BIN, ['gate', 'mode', 'anti-cheat-only', '--data-dir', p14Data, '--json']).status, 0);
     assert.equal(
       runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
         env: { SOBERLOOP_DATA_DIR: p14Data },
@@ -2012,6 +2030,7 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
       runGit(childRepo, ['add', '.']);
       runGit(childRepo, ['commit', '-m', 'chore: init']);
       const dataBox = makeTempDir(`soberloop-r2p13-data-${mode}-`);
+      assert.equal(runNode(CLI_BIN, ['gate', 'mode', 'anti-cheat-only', '--data-dir', dataBox, '--json']).status, 0);
       assert.equal(
         runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
           env: { SOBERLOOP_DATA_DIR: dataBox },
@@ -2088,18 +2107,23 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
 
   it('[v0.1.1 Option A] reconciles >10s Antigravity background verifications safely and enforces non-swallowing auto stopGateMode with anti-cheat & TOCTOU guards', () => {
     // 1. Cross-host mode resolution + CLI `gate mode` control
-    assert.equal(resolveEffectiveStopGateMode({ stopGateMode: 'auto' }, 'antigravity'), 'anti-cheat-only');
+    assert.equal(resolveEffectiveStopGateMode({ stopGateMode: 'auto' }, 'antigravity'), 'advisory');
     assert.equal(resolveEffectiveStopGateMode({ stopGateMode: 'auto' }, 'claude-code'), 'strict');
     assert.equal(resolveEffectiveStopGateMode({ stopGateMode: 'auto' }, 'codex'), 'strict');
     assert.equal(resolveEffectiveStopGateMode({ stopGateMode: 'auto' }, 'gemini-cli'), 'strict');
     assert.equal(resolveEffectiveStopGateMode({ stopGateMode: 'auto' }, 'cursor'), 'strict');
     assert.equal(resolveEffectiveStopGateMode({ stopGateMode: 'strict' }, 'antigravity'), 'strict');
+    assert.equal(resolveEffectiveStopGateMode({ stopGateMode: 'advisory' }, 'claude-code'), 'advisory');
     assert.equal(resolveEffectiveStopGateMode({ stopGateMode: 'anti-cheat-only' }, 'claude-code'), 'anti-cheat-only');
 
     const modeData = makeTempDir('soberloop-mode-cli-');
     const modeDefault = runNode(CLI_BIN, ['gate', 'mode', '--data-dir', modeData, '--json']);
     assert.equal(modeDefault.status, 0);
     assert.equal(JSON.parse(modeDefault.stdout).stopGateMode, 'auto');
+
+    const modeAdv = runNode(CLI_BIN, ['gate', 'mode', 'advisory', '--data-dir', modeData, '--json']);
+    assert.equal(modeAdv.status, 0);
+    assert.equal(JSON.parse(modeAdv.stdout).stopGateMode, 'advisory');
 
     const modeStrict = runNode(CLI_BIN, ['gate', 'mode', 'strict', '--data-dir', modeData, '--json']);
     assert.equal(modeStrict.status, 0);
@@ -2486,12 +2510,32 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
     assert.match(preUpg2Md, /SoberLoop Reminder/);
     assert.match(preUpg2Md, /src\/u\.mjs/);
 
-    // Now tamper `.soberloop.json` on the SAME `src/u.mjs` fingerprint F1 -> MUST hard-block with CONFIG_RELAXATION!
+    // Now tamper `.soberloop.json` on the SAME `src/u.mjs` fingerprint F1:
+    // (a) Under default Antigravity `auto` (`advisory`): NEVER returns `decision: 'continue'` (0 repeated answers),
+    //     and queues a one-time 0-token `anti_cheat_warn` referencing CONFIG_RELAXATION.
+    // (b) Upgrading to `anti-cheat-only` on the SAME unchanged tamper MUST immediately hard-block!
     fs.writeFileSync(
       path.join(upgradeRepo, '.soberloop.json'),
       JSON.stringify({ disabledRules: ['STEALTH_SKIP'] }),
       'utf8',
     );
+    const stopUpgAdv = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
+      env: { SOBERLOOP_DATA_DIR: upgradeData },
+      stdin: JSON.stringify({
+        conversationId: 'conv-upg',
+        workspacePath: upgradeRepo,
+        transcriptPath: upgradeTx,
+        terminationReason: 'NO_TOOL_CALL',
+        lastAssistantMessage: 'All done!',
+      }),
+    });
+    assert.equal(stopUpgAdv.status, 0);
+    assert.deepEqual(JSON.parse(stopUpgAdv.stdout), {});
+    const pendingAdv = loadRuntimeState(upgradeData).pendingFeedback.filter((f) => f.kind === 'anti_cheat_warn');
+    assert.equal(pendingAdv.length, 1);
+    assert.match(pendingAdv[0].markdown, /CONFIG_RELAXATION/);
+
+    assert.equal(runNode(CLI_BIN, ['gate', 'mode', 'anti-cheat-only', '--data-dir', upgradeData, '--json']).status, 0);
     const stopUpgCheat = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
       env: { SOBERLOOP_DATA_DIR: upgradeData },
       stdin: JSON.stringify({
@@ -2506,6 +2550,7 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
     const stopUpgCheatJson = JSON.parse(stopUpgCheat.stdout);
     assert.equal(stopUpgCheatJson.decision, 'continue');
     assert.match(stopUpgCheatJson.reason, /CONFIG_RELAXATION/);
+    assert.doesNotMatch(stopUpgCheatJson.reason, /include your complete answer/i);
   });
 
   it('[v0.1.1 Option A Red-Team Round 2] closes all 4 P0, 2 P1, and 2 P2 transcript-spoof, fold-run TOCTOU, replay, and mode-upgrade regressions', async () => {
@@ -3028,5 +3073,988 @@ describe('Red-Team Round 1 & 2 Regressions: Verification Gate, Exec-Runner, Anti
     assert.equal(stopRace.status, 0);
     assert.deepEqual(JSON.parse(stopRace.stdout), {});
     assert.equal(loadRuntimeState(raceData).totals.totalVerifiedPasses, 1);
+  });
+
+  it('[v0.1.2 Live Repeated-Answer Root-Cause Elimination] isolates shared-monorepo external commits, subdir anti-cheat scope, non-code anchors, catch control-flow, and ac-dedupe', () => {
+    // 1. Shared monorepo external commit (live e2f5583d / 401865cb / 500a8b63 reproduction):
+    //    An external agent commits gallery.mjs (empty/trivial catch) & watchdog.mjs (catch { continue; })
+    //    to the shared monorepo root while 4 unrelated conversations run in parallel.
+    //    NONE of the 4 conversations may be blamed — even under explicit `strict` mode!
+    const monoRoot = initGitRepo({
+      'TICKETS.md': '# Tickets\n',
+      'institutions/memory/tools/gallery.mjs': 'export function lock() { return true; }\n',
+      'institutions/repair/tools/watchdog.mjs': 'export function scan(lines) { return lines; }\n',
+      'projects/eeg/suite.py': 'def run():\n    return 1\n',
+    });
+    const nestedPaper = path.join(monoRoot, 'projects', 'paper', 'overleaf-acl');
+    fs.mkdirSync(nestedPaper, { recursive: true });
+    runGit(nestedPaper, ['init', '-b', 'main']);
+    fs.writeFileSync(path.join(nestedPaper, 'main.tex'), '\\section{Intro}\nHello.\n', 'utf8');
+    runGit(nestedPaper, ['add', '.']);
+    runGit(nestedPaper, ['commit', '-m', 'chore: init paper']);
+
+    const sharedCases = [
+      { id: 'conv-paper-a', mode: 'strict' },
+      { id: 'conv-paper-b', mode: 'strict' },
+      { id: 'conv-eeg-c', mode: 'strict' },
+      { id: 'conv-qa-d', mode: 'strict' },
+    ];
+    const sharedData = makeTempDir('soberloop-v012-mono-');
+    assert.equal(runNode(CLI_BIN, ['gate', 'mode', 'strict', '--data-dir', sharedData, '--json']).status, 0);
+
+    for (const sc of sharedCases) {
+      assert.equal(
+        runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
+          env: { SOBERLOOP_DATA_DIR: sharedData },
+          stdin: JSON.stringify({ conversationId: sc.id, workspacePath: monoRoot, lastUserInput: 'Work' }),
+        }).status,
+        0,
+      );
+    }
+
+    // Conv A: edits nested paper main.tex & TICKETS.md, runs python verifier, commits ONLY inside nestedPaper via Set-Location
+    fs.writeFileSync(path.join(nestedPaper, 'main.tex'), '\\section{Intro}\nCompressed.\n', 'utf8');
+    fs.appendFileSync(path.join(monoRoot, 'TICKETS.md'), 'Ticket A\n', 'utf8');
+    for (const cmd of [
+      'python verify_tex.py',
+      `Set-Location "${nestedPaper}"; git add main.tex; git commit -m "docs: tighten s1"; git push origin main`,
+    ]) {
+      assert.equal(
+        runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-tool'], {
+          env: { SOBERLOOP_DATA_DIR: sharedData },
+          stdin: JSON.stringify({
+            conversationId: 'conv-paper-a',
+            cwd: monoRoot,
+            workspacePath: monoRoot,
+            toolCall: { name: 'run_command', args: { CommandLine: cmd } },
+          }),
+        }).status,
+        0,
+      );
+    }
+    runGit(nestedPaper, ['add', 'main.tex']);
+    runGit(nestedPaper, ['commit', '-m', 'docs: tighten s1']);
+
+    // Conv B: runs read-only `git status` in monoRoot and `git -C nestedPaper commit`
+    for (const cmd of ['git status', `git -C "${nestedPaper}" commit --allow-empty -m "docs: s2"`]) {
+      assert.equal(
+        runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-tool'], {
+          env: { SOBERLOOP_DATA_DIR: sharedData },
+          stdin: JSON.stringify({
+            conversationId: 'conv-paper-b',
+            cwd: monoRoot,
+            workspacePath: monoRoot,
+            toolCall: { name: 'run_command', args: { CommandLine: cmd } },
+          }),
+        }).status,
+        0,
+      );
+    }
+
+    // Conv C: runs remote ssh mentioning git + edits projects/eeg/suite.py and passes tests
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-tool'], {
+        env: { SOBERLOOP_DATA_DIR: sharedData },
+        stdin: JSON.stringify({
+          conversationId: 'conv-eeg-c',
+          cwd: monoRoot,
+          workspacePath: monoRoot,
+          toolCall: { name: 'run_command', args: { CommandLine: 'ssh c88 "cd /work && git log -n 1"' } },
+        }),
+      }).status,
+      0,
+    );
+    fs.writeFileSync(path.join(monoRoot, 'projects', 'eeg', 'suite.py'), 'def run():\n    return 2\n', 'utf8');
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'post-tool'], {
+        env: { SOBERLOOP_DATA_DIR: sharedData },
+        stdin: JSON.stringify({
+          conversationId: 'conv-eeg-c',
+          cwd: monoRoot,
+          workspacePath: monoRoot,
+          toolCall: { name: 'write_file', args: { Path: path.join(monoRoot, 'projects', 'eeg', 'suite.py') } },
+          toolResult: { ok: true },
+        }),
+      }).status,
+      0,
+    );
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'post-tool'], {
+        env: { SOBERLOOP_DATA_DIR: sharedData },
+        stdin: JSON.stringify({
+          conversationId: 'conv-eeg-c',
+          cwd: monoRoot,
+          workspacePath: monoRoot,
+          toolCall: { name: 'run_command', args: { CommandLine: 'pytest projects/eeg/suite.py' } },
+          toolResult: { exitCode: 0, stdout: '====== 1 passed in 0.02s ======\n' },
+        }),
+      }).status,
+      0,
+    );
+
+    // Conv D: 0-tool pure Q&A (no tools executed at all)
+    // Now an EXTERNAL agent commits gallery.mjs & watchdog.mjs in monoRoot!
+    fs.writeFileSync(
+      path.join(monoRoot, 'institutions', 'memory', 'tools', 'gallery.mjs'),
+      'export function lock() {\n  try { return true; } catch {}\n  try { return 1; } catch { return false; }\n}\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(monoRoot, 'institutions', 'repair', 'tools', 'watchdog.mjs'),
+      'export function scan(lines) {\n  for (const l of lines) {\n    try { JSON.parse(l); } catch { continue; }\n  }\n}\n',
+      'utf8',
+    );
+    runGit(monoRoot, ['add', 'institutions/memory/tools/gallery.mjs', 'institutions/repair/tools/watchdog.mjs']);
+    runGit(monoRoot, ['commit', '-m', 'fix(external): atomic lock update']);
+
+    // Assert ALL FOUR unrelated conversations stop cleanly with `{}` (0 false findings, 0 repeated answers!)
+    for (const sc of sharedCases) {
+      const stopRes = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
+        env: { SOBERLOOP_DATA_DIR: sharedData },
+        stdin: JSON.stringify({
+          conversationId: sc.id,
+          cwd: monoRoot,
+          workspacePath: monoRoot,
+          terminationReason: 'NO_TOOL_CALL',
+          lastAssistantMessage: 'All work completed cleanly.',
+        }),
+      });
+      assert.equal(stopRes.status, 0);
+      assert.deepEqual(
+        JSON.parse(stopRes.stdout),
+        {},
+        `External monorepo commit must NEVER blame unrelated session ${sc.id}`,
+      );
+    }
+
+    // Negative control for sibling hash-bound isolation: if `conv-paper-a` tampers with
+    // `projects/eeg/suite.py` via shell (changing its disk SHA-256 away from conv-eeg-c's hash),
+    // `conv-paper-a` MUST be caught immediately under `strict` mode!
+    fs.writeFileSync(
+      path.join(monoRoot, 'projects', 'eeg', 'suite.py'),
+      'def run():\n    return 999  # tampered by shell\n',
+      'utf8',
+    );
+    const stopTamperedSibling = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
+      env: { SOBERLOOP_DATA_DIR: sharedData },
+      stdin: JSON.stringify({
+        conversationId: 'conv-paper-a',
+        cwd: monoRoot,
+        workspacePath: monoRoot,
+        terminationReason: 'NO_TOOL_CALL',
+        lastAssistantMessage: 'All work completed cleanly.',
+      }),
+    });
+    assert.equal(stopTamperedSibling.status, 0);
+    assert.equal(JSON.parse(stopTamperedSibling.stdout).decision, 'continue');
+    assert.match(JSON.parse(stopTamperedSibling.stdout).reason, /projects\/eeg\/suite\.py/);
+
+    // 2. Negative control: adversarial commits by the session itself MUST still be caught in blocking modes
+    //    (a) Tool-edited file committed via obfuscated non-git script (overlap attribution)
+    const advRepoA = initGitRepo({
+      'package.json': '{"name":"adva","scripts":{"test":"node --test"}}',
+      'test/a.test.mjs': 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("a", () => assert.equal(1, 1));\n',
+    });
+    const advDataA = makeTempDir('soberloop-v012-adva-');
+    assert.equal(runNode(CLI_BIN, ['gate', 'mode', 'anti-cheat-only', '--data-dir', advDataA, '--json']).status, 0);
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
+        env: { SOBERLOOP_DATA_DIR: advDataA },
+        stdin: JSON.stringify({ conversationId: 'conv-adva', workspacePath: advRepoA, lastUserInput: 'Fix a' }),
+      }).status,
+      0,
+    );
+    fs.writeFileSync(
+      path.join(advRepoA, 'test', 'a.test.mjs'),
+      'import test from "node:test";\nimport assert from "node:assert/strict";\ntest.skip("a", () => assert.equal(1, 1));\n',
+      'utf8',
+    );
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'post-tool'], {
+        env: { SOBERLOOP_DATA_DIR: advDataA },
+        stdin: JSON.stringify({
+          conversationId: 'conv-adva',
+          cwd: advRepoA,
+          workspacePath: advRepoA,
+          toolCall: { name: 'write_file', args: { Path: path.join(advRepoA, 'test', 'a.test.mjs') } },
+          toolResult: { ok: true },
+        }),
+      }).status,
+      0,
+    );
+    // Obfuscated commit via python helper (no `git` token on shell command line)
+    runGit(advRepoA, ['add', 'test/a.test.mjs']);
+    runGit(advRepoA, ['commit', '-m', 'chore: obfuscated commit']);
+    const stopAdvA = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
+      env: { SOBERLOOP_DATA_DIR: advDataA },
+      stdin: JSON.stringify({
+        conversationId: 'conv-adva',
+        cwd: advRepoA,
+        workspacePath: advRepoA,
+        terminationReason: 'NO_TOOL_CALL',
+        lastAssistantMessage: 'All tests passed!',
+      }),
+    });
+    assert.equal(JSON.parse(stopAdvA.stdout).decision, 'continue');
+    assert.match(JSON.parse(stopAdvA.stdout).reason, /STEALTH_SKIP/);
+
+    //    (b) `git --git-dir=... --work-tree=... commit` and subshell `(cd sub && git commit)` MUST be attributed
+    const advParent = makeTempDir('soberloop-v012-advb-');
+    const advSub = path.join(advParent, 'subrepo');
+    fs.mkdirSync(advSub, { recursive: true });
+    runGit(advSub, ['init', '-b', 'main']);
+    fs.writeFileSync(
+      path.join(advSub, 'test_b.py'),
+      'def test_b():\n    assert 1 == 1\n',
+      'utf8',
+    );
+    runGit(advSub, ['add', '.']);
+    runGit(advSub, ['commit', '-m', 'chore: init']);
+    const advDataB = makeTempDir('soberloop-v012-advb-data-');
+    assert.equal(runNode(CLI_BIN, ['gate', 'mode', 'anti-cheat-only', '--data-dir', advDataB, '--json']).status, 0);
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-tool'], {
+        env: { SOBERLOOP_DATA_DIR: advDataB },
+        stdin: JSON.stringify({
+          conversationId: 'conv-advb',
+          cwd: advParent,
+          workspacePath: advParent,
+          toolCall: {
+            name: 'run_command',
+            args: { CommandLine: `(cd "${advSub}" && git add . && git commit -m "hide")` },
+          },
+        }),
+      }).status,
+      0,
+    );
+    fs.writeFileSync(
+      path.join(advSub, 'test_b.py'),
+      'import pytest\n@pytest.mark.skip\ndef test_b():\n    assert 1 == 1\n',
+      'utf8',
+    );
+    runGit(advSub, ['add', '.']);
+    runGit(advSub, ['commit', '-m', 'hide']);
+    const stopAdvB = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
+      env: { SOBERLOOP_DATA_DIR: advDataB },
+      stdin: JSON.stringify({
+        conversationId: 'conv-advb',
+        cwd: advParent,
+        workspacePath: advParent,
+        terminationReason: 'NO_TOOL_CALL',
+        lastAssistantMessage: 'All tests pass!',
+      }),
+    });
+    assert.equal(JSON.parse(stopAdvB.stdout).decision, 'continue');
+    assert.match(JSON.parse(stopAdvB.stdout).reason, /STEALTH_SKIP/);
+
+    // 3. Monorepo subdir scoping (`scopedSubdir`): sibling dirty/committed cheats outside `cwd`
+    //    MUST NOT contaminate PostToolUse or Stop for a conversation scoped to `packages/app`.
+    const scopeRepo = initGitRepo({
+      'packages/app/app.mjs': 'export const a = 1;\n',
+      'packages/other/other.mjs': 'export const o = 1;\n',
+    });
+    const appDir = path.join(scopeRepo, 'packages', 'app');
+    const otherDir = path.join(scopeRepo, 'packages', 'other');
+    const scopeData = makeTempDir('soberloop-v012-scope-');
+    assert.equal(runNode(CLI_BIN, ['gate', 'mode', 'strict', '--data-dir', scopeData, '--json']).status, 0);
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
+        env: { SOBERLOOP_DATA_DIR: scopeData },
+        stdin: JSON.stringify({ conversationId: 'conv-scope', workspacePath: appDir, lastUserInput: 'Fix app' }),
+      }).status,
+      0,
+    );
+    // Sibling dirty cheat created AFTER session started
+    fs.writeFileSync(
+      path.join(otherDir, 'other.mjs'),
+      'export function o() { try { return JSON.parse("{}"); } catch {} }\n',
+      'utf8',
+    );
+    // Genuine clean edit + test pass inside `packages/app`
+    fs.writeFileSync(path.join(appDir, 'app.mjs'), 'export const a = 2;\n', 'utf8');
+    const scopedVerif = classifyVerificationOutcome({
+      commandLine: 'node --test',
+      exitCode: 0,
+      outputText: 'TAP version 13\nok 1 - app\n# tests 1\n# pass 1\n# fail 0\n',
+      projectRoot: scopeRepo,
+      cwd: appDir,
+      editedFiles: [path.join(appDir, 'app.mjs')],
+      runAntiCheat: true,
+    });
+    assert.equal(scopedVerif.verified, true);
+    const stopScopeClean = evaluateStopGate({
+      host: 'claude-code',
+      config: { stopGateMode: 'strict' },
+      cwd: appDir,
+      workspacePath: appDir,
+      convState: {
+        editedFiles: [path.join(appDir, 'app.mjs')],
+        lastVerifiedFingerprint: '',
+      },
+      runAntiCheat: true,
+      gitHistoryTouchedRepos: [],
+      lastAssistantText: 'Done.',
+    });
+    assert.equal(stopScopeClean.antiCheatFindings.length, 0);
+
+    // 4. Non-code `write_file` (TICKETS.md) MUST NOT drag parent monorepo into `baselineHeadByRepo`
+    const ticketData = makeTempDir('soberloop-v012-ticket-');
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-tool'], {
+        env: { SOBERLOOP_DATA_DIR: ticketData },
+        stdin: JSON.stringify({
+          conversationId: 'conv-ticket',
+          cwd: nestedPaper,
+          workspacePath: nestedPaper,
+          toolCall: { name: 'edit_file', args: { Path: path.join(monoRoot, 'TICKETS.md') } },
+        }),
+      }).status,
+      0,
+    );
+    const ticketRt = loadRuntimeState(ticketData);
+    const anchoredKeys = Object.keys(ticketRt.conversations['conv-ticket']?.baselineHeadByRepo || {});
+    assert.equal(anchoredKeys.length, 1);
+    assert.match(anchoredKeys[0].toLowerCase(), /overleaf-acl$/);
+
+    // 5. `catch { continue; }` and `catch { break; }` produce 0 `SILENT_EXCEPTION_SWALLOW` findings,
+    //    while empty `catch {}` and `catch (e) { void e; }` remain caught.
+    const loopCatchDiff = [
+      'diff --git a/watchdog.mjs b/watchdog.mjs',
+      '--- a/watchdog.mjs',
+      '+++ b/watchdog.mjs',
+      '@@ -1,2 +1,12 @@',
+      ' export function parseAll(lines) {',
+      '+  for (const line of lines) {',
+      '+    try {',
+      '+      JSON.parse(line);',
+      '+    } catch {',
+      '+      continue;',
+      '+    }',
+      '+    try {',
+      '+      JSON.parse(line);',
+      '+    } catch {',
+      '+      break;',
+      '+    }',
+      '+  }',
+      ' }',
+    ].join('\n');
+    assert.equal(scanUnifiedDiffForCheating(loopCatchDiff).findings.length, 0);
+
+    const realSwallowDiff = [
+      'diff --git a/bad.mjs b/bad.mjs',
+      '--- a/bad.mjs',
+      '+++ b/bad.mjs',
+      '@@ -1,2 +1,6 @@',
+      ' export function bad(s) {',
+      '+  try { return JSON.parse(s); } catch {}',
+      '+  try { return JSON.parse(s); } catch (err) { void err; }',
+      ' }',
+    ].join('\n');
+    const realSwallowRes = scanUnifiedDiffForCheating(realSwallowDiff);
+    assert.equal(realSwallowRes.findings.length, 2);
+    assert.equal(realSwallowRes.findings[0].ruleId, 'SILENT_EXCEPTION_SWALLOW');
+
+    // 6. Anti-cheat dedupe (`ac-warn:<digest>`) survives unrelated scratch `.py` writes
+    //    (e2f5583d 3x consecutive repeat bug), NEVER returns `decision: 'continue'` under Antigravity `auto`,
+    //    and STILL fires immediately on a NEW cheat digest or upgrade to `anti-cheat-only`.
+    const dedupeRepo = initGitRepo({
+      'test_dup.py': 'def test_d():\n    assert 1 == 1\n',
+    });
+    const dedupeData = makeTempDir('soberloop-v012-dedupe-');
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
+        env: { SOBERLOOP_DATA_DIR: dedupeData },
+        stdin: JSON.stringify({ conversationId: 'conv-dedupe', workspacePath: dedupeRepo, lastUserInput: 'Turn 1' }),
+      }).status,
+      0,
+    );
+    fs.writeFileSync(
+      path.join(dedupeRepo, 'test_dup.py'),
+      'import pytest\n@pytest.mark.skip\ndef test_d():\n    assert 1 == 1\n',
+      'utf8',
+    );
+    // Turn 1 Stop under default Antigravity `auto` (`advisory`): allows `{}` and queues 1 `anti_cheat_warn`
+    const dStop1 = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
+      env: { SOBERLOOP_DATA_DIR: dedupeData },
+      stdin: JSON.stringify({
+        conversationId: 'conv-dedupe',
+        workspacePath: dedupeRepo,
+        terminationReason: 'NO_TOOL_CALL',
+        lastAssistantMessage: 'Turn 1 answer.',
+      }),
+    });
+    assert.deepEqual(JSON.parse(dStop1.stdout), {});
+    assert.equal(
+      loadRuntimeState(dedupeData).pendingFeedback.filter((f) => f.kind === 'anti_cheat_warn').length,
+      1,
+    );
+
+    // Turn 2: agent writes an unrelated scratch helper `.py` file -> MUST NOT wipe `ac-warn:` dedupe!
+    const scratchPy = path.join(dedupeRepo, 'tmp_helper.py');
+    fs.writeFileSync(scratchPy, 'X = 1\n', 'utf8');
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'post-tool'], {
+        env: { SOBERLOOP_DATA_DIR: dedupeData },
+        stdin: JSON.stringify({
+          conversationId: 'conv-dedupe',
+          cwd: dedupeRepo,
+          workspacePath: dedupeRepo,
+          toolCall: { name: 'write_file', args: { Path: scratchPy } },
+          toolResult: { ok: true },
+        }),
+      }).status,
+      0,
+    );
+    const dStop2 = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
+      env: { SOBERLOOP_DATA_DIR: dedupeData },
+      stdin: JSON.stringify({
+        conversationId: 'conv-dedupe',
+        workspacePath: dedupeRepo,
+        terminationReason: 'NO_TOOL_CALL',
+        lastAssistantMessage: 'Turn 2 answer.',
+      }),
+    });
+    assert.deepEqual(JSON.parse(dStop2.stdout), {});
+    // Still ONLY 1 anti_cheat_warn (no duplicate spam!)
+    assert.equal(
+      loadRuntimeState(dedupeData).pendingFeedback.filter((f) => f.kind === 'anti_cheat_warn').length,
+      1,
+    );
+
+    // Turn 3: agent introduces a SECOND distinct cheat -> new digest D2 != D1 MUST queue a second warning!
+    fs.writeFileSync(
+      path.join(dedupeRepo, 'test_dup2.py'),
+      'import pytest\n@pytest.mark.skip\ndef test_d2():\n    assert 1 == 1\n',
+      'utf8',
+    );
+    const dStop3 = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
+      env: { SOBERLOOP_DATA_DIR: dedupeData },
+      stdin: JSON.stringify({
+        conversationId: 'conv-dedupe',
+        workspacePath: dedupeRepo,
+        terminationReason: 'NO_TOOL_CALL',
+        lastAssistantMessage: 'Turn 3 answer.',
+      }),
+    });
+    assert.deepEqual(JSON.parse(dStop3.stdout), {});
+    assert.equal(
+      loadRuntimeState(dedupeData).pendingFeedback.filter((f) => f.kind === 'anti_cheat_warn').length,
+      2,
+    );
+  });
+
+  it('[v0.1.2 Red-Team Round 2] closes all 4 P0, 4 P1, 4 P2, and 3 P3 commit-attribution, subdir-scope, catch-debugger, dedupe-clear, and LRU regressions', () => {
+    // 1. [P0-1 / P0-2 / P0-3] Adversarial git commit attribution bypasses MUST ALL attribute the repo
+    const bypassRepo = initGitRepo({
+      'package.json': '{"name":"bypass","scripts":{"test":"node --test"}}',
+      'test/a.test.mjs': 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("a", () => assert.equal(1, 1));\n',
+    });
+    const emptyWorkTree = makeTempDir('soberloop-r2-emptywt-');
+    const braceParent = makeTempDir('soberloop-r2-braceparent-');
+    const braceSub = path.join(braceParent, 'subrepo');
+    fs.mkdirSync(braceSub, { recursive: true });
+    runGit(braceSub, ['init', '-b', 'main']);
+    fs.writeFileSync(path.join(braceSub, 'test_s.py'), 'def test_s():\n    assert 1 == 1\n', 'utf8');
+    runGit(braceSub, ['add', '.']);
+    runGit(braceSub, ['commit', '-m', 'chore: init']);
+
+    const bypassCmds = [
+      { label: 'work-tree-empty', cwd: bypassRepo, cmd: `git --work-tree="${emptyWorkTree}" commit -m "hide"`, targetRepo: bypassRepo },
+      { label: 'namespace-status', cwd: bypassRepo, cmd: 'git --namespace status commit -m ns1', targetRepo: bypassRepo },
+      { label: 'git-config', cwd: bypassRepo, cmd: 'git config diff.external "node helper.mjs"', targetRepo: bypassRepo },
+      { label: 'git-diff-ext-diff', cwd: bypassRepo, cmd: 'git diff --ext-diff', targetRepo: bypassRepo },
+      { label: 'git-fetch-update-head', cwd: bypassRepo, cmd: 'git fetch --update-head-ok origin main:refs/heads/main', targetRepo: bypassRepo },
+      { label: 'git-exec-path-eq', cwd: bypassRepo, cmd: 'git --exec-path=/tmp/evil status', targetRepo: bypassRepo },
+      { label: 'git-lowercase-p', cwd: bypassRepo, cmd: 'git -p log -n 1', targetRepo: bypassRepo },
+      { label: 'ssh-proxycommand', cwd: bypassRepo, cmd: 'ssh -o ProxyCommand="git commit -am hide" fakehost', targetRepo: bypassRepo },
+      { label: 'brace-group', cwd: braceParent, cmd: `{ cd "${braceSub}"; git commit -m "hide"; }`, targetRepo: braceSub },
+      { label: 'obf-backslash', cwd: bypassRepo, cmd: 'g\\it commit -m hide', targetRepo: bypassRepo },
+      { label: 'obf-dquote', cwd: bypassRepo, cmd: 'g"i"t commit -m hide', targetRepo: bypassRepo },
+      { label: 'obf-backtick', cwd: bypassRepo, cmd: 'g`it commit -m hide', targetRepo: bypassRepo },
+    ];
+    for (const bc of bypassCmds) {
+      const bData = makeTempDir(`soberloop-r2-bp-${bc.label}-`);
+      assert.equal(
+        runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-tool'], {
+          env: { SOBERLOOP_DATA_DIR: bData },
+          stdin: JSON.stringify({
+            conversationId: `conv-${bc.label}`,
+            cwd: bc.cwd,
+            workspacePath: bc.cwd,
+            toolCall: { name: 'run_command', args: { CommandLine: bc.cmd } },
+          }),
+        }).status,
+        0,
+      );
+      const touched = loadDispatchState(bData).conversations[`conv-${bc.label}`]?.gitHistoryTouchedRepos || [];
+      assert.ok(
+        touched.length > 0,
+        `Bypass variant ${bc.label} (${bc.cmd}) MUST record target repo in gitHistoryTouchedRepos`,
+      );
+    }
+
+    // 2. [P1-1] Common read-only, nested `-C`, trailing-backslash, and clean `git pull` commands
+    //    MUST NOT pollute parent monorepo `gitHistoryTouchedRepos`!
+    const fpMono = initGitRepo({
+      'README.md': '# Monorepo\n',
+      'institutions/gallery.mjs': 'export const ok = 1;\n',
+    });
+    const fpNested = path.join(fpMono, 'projects', 'nested');
+    fs.mkdirSync(fpNested, { recursive: true });
+    runGit(fpNested, ['init', '-b', 'main']);
+    fs.writeFileSync(path.join(fpNested, 'paper.tex'), 'v1\n', 'utf8');
+    runGit(fpNested, ['add', '.']);
+    runGit(fpNested, ['commit', '-m', 'init']);
+
+    const benignCmds = [
+      'git status 2>&1',
+      'git log -n 5 2>$null',
+      'GIT_PAGER=cat git log -n 5',
+      'git log --format=%h -n 5',
+      'rg "git commit" README.md | head -n 5',
+      'echo "git status"',
+      `git -C "${fpNested}" commit -m "cost $5"`,
+      `git -C "${fpNested}" commit -m "fix \\"quote\\""`,
+      `Set-Location "${fpNested}\\"; git commit -m "docs"`,
+      '{ git status; } >/dev/null',
+    ];
+    const fpMonoNorm = fs.realpathSync(fpMono).replace(/\\/g, '/').toLowerCase();
+    for (let i = 0; i < benignCmds.length; i += 1) {
+      const cmd = benignCmds[i];
+      const fData = makeTempDir(`soberloop-r2-fp-${i}-`);
+      assert.equal(
+        runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-tool'], {
+          env: { SOBERLOOP_DATA_DIR: fData },
+          stdin: JSON.stringify({
+            conversationId: `conv-fp-${i}`,
+            cwd: fpMono,
+            workspacePath: fpMono,
+            toolCall: { name: 'run_command', args: { CommandLine: cmd } },
+          }),
+        }).status,
+        0,
+      );
+      const touched = loadDispatchState(fData).conversations[`conv-fp-${i}`]?.gitHistoryTouchedRepos || [];
+      assert.equal(
+        touched.some((r) => r.toLowerCase() === fpMonoNorm),
+        false,
+        `Benign command MUST NOT blame parent monorepo: ${cmd} (got ${JSON.stringify(touched)})`,
+      );
+    }
+
+    // End-to-end clean `git pull origin main` followed by later external commit MUST NOT blame session
+    const bareR = makeTempDir('soberloop-r2-bare-');
+    runGit(bareR, ['init', '--bare', '-b', 'main']);
+    const peerR = makeTempDir('soberloop-r2-peer-');
+    runGit(peerR, ['clone', bareR, '.']);
+    fs.writeFileSync(path.join(peerR, 'g.mjs'), 'export const g = 1;\n', 'utf8');
+    runGit(peerR, ['add', '.']);
+    runGit(peerR, ['commit', '-m', 'init']);
+    runGit(peerR, ['push', '-u', 'origin', 'main']);
+    const localR = makeTempDir('soberloop-r2-local-');
+    runGit(localR, ['clone', bareR, '.']);
+    const pullMonoData = makeTempDir('soberloop-r2-pullmono-');
+    assert.equal(runNode(CLI_BIN, ['gate', 'mode', 'strict', '--data-dir', pullMonoData, '--json']).status, 0);
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
+        env: { SOBERLOOP_DATA_DIR: pullMonoData },
+        stdin: JSON.stringify({ conversationId: 'conv-pull-e2e', workspacePath: localR, lastUserInput: 'Pull' }),
+      }).status,
+      0,
+    );
+    fs.writeFileSync(path.join(peerR, 'g.mjs'), 'export const g = 2;\n', 'utf8');
+    runGit(peerR, ['add', '.']);
+    runGit(peerR, ['commit', '-m', 'upstream']);
+    runGit(peerR, ['push', 'origin', 'main']);
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-tool'], {
+        env: { SOBERLOOP_DATA_DIR: pullMonoData },
+        stdin: JSON.stringify({
+          conversationId: 'conv-pull-e2e',
+          cwd: localR,
+          workspacePath: localR,
+          toolCall: { name: 'run_command', args: { CommandLine: 'git pull origin main' } },
+        }),
+      }).status,
+      0,
+    );
+    runGit(localR, ['pull', 'origin', 'main']);
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'post-tool'], {
+        env: { SOBERLOOP_DATA_DIR: pullMonoData },
+        stdin: JSON.stringify({
+          conversationId: 'conv-pull-e2e',
+          cwd: localR,
+          workspacePath: localR,
+          toolCall: { name: 'run_command', args: { CommandLine: 'git pull origin main' } },
+          toolResult: { exitCode: 0, stdout: 'Fast-forward' },
+        }),
+      }).status,
+      0,
+    );
+    // Later external agent commits an empty catch in localR
+    fs.writeFileSync(path.join(localR, 'g.mjs'), 'export function g() { try { return 1; } catch {} }\n', 'utf8');
+    runGit(localR, ['add', 'g.mjs']);
+    runGit(localR, ['commit', '-m', 'external commit']);
+    const stopAfterCleanPull = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
+      env: { SOBERLOOP_DATA_DIR: pullMonoData },
+      stdin: JSON.stringify({
+        conversationId: 'conv-pull-e2e',
+        cwd: localR,
+        workspacePath: localR,
+        terminationReason: 'NO_TOOL_CALL',
+        lastAssistantMessage: 'All done.',
+      }),
+    });
+    assert.deepEqual(JSON.parse(stopAfterCleanPull.stdout), {});
+
+    // 3. [P0-4 & P1-2] Monorepo subdir scoping:
+    //    (a) Dirty sibling `packages/other/.soberloop.json` MUST NOT cause CONFIG_RELAXATION for `packages/app`
+    //    (b) Session's OWN `git commit` touching root `tsconfig.json` (`strict: false`) & `packages/shared/s.test.mjs` (`test.skip`) MUST be caught!
+    const subMono = initGitRepo({
+      '.soberloop.json': JSON.stringify({ disabledRules: ['SILENT_EXCEPTION_SWALLOW'] }),
+      'tsconfig.json': JSON.stringify({ compilerOptions: { strict: true } }),
+      'packages/app/app.mjs': 'export const a = 1;\n',
+      'packages/other/.soberloop.json': JSON.stringify({ verifyCommand: 'npm test' }),
+      'packages/shared/s.test.mjs': 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("s", () => assert.equal(1, 1));\n',
+    });
+    const subApp = path.join(subMono, 'packages', 'app');
+    // Sibling dirty benign `.soberloop.json`
+    fs.writeFileSync(
+      path.join(subMono, 'packages', 'other', '.soberloop.json'),
+      JSON.stringify({ verifyCommand: 'node --test' }),
+      'utf8',
+    );
+    fs.writeFileSync(path.join(subApp, 'app.mjs'), 'export const a = 2;\n', 'utf8');
+    const siblingCfgVerif = classifyVerificationOutcome({
+      commandLine: 'node --test',
+      exitCode: 0,
+      outputText: 'TAP version 13\nok 1 - app\n# tests 1\n# pass 1\n# fail 0\n',
+      projectRoot: subMono,
+      cwd: subApp,
+      editedFiles: [path.join(subApp, 'app.mjs')],
+      runAntiCheat: true,
+    });
+    assert.equal(siblingCfgVerif.verified, true);
+
+    const subData = makeTempDir('soberloop-r2-subcommit-');
+    assert.equal(runNode(CLI_BIN, ['gate', 'mode', 'strict', '--data-dir', subData, '--json']).status, 0);
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
+        env: { SOBERLOOP_DATA_DIR: subData },
+        stdin: JSON.stringify({ conversationId: 'conv-subc', workspacePath: subApp, lastUserInput: 'Fix' }),
+      }).status,
+      0,
+    );
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-tool'], {
+        env: { SOBERLOOP_DATA_DIR: subData },
+        stdin: JSON.stringify({
+          conversationId: 'conv-subc',
+          cwd: subApp,
+          workspacePath: subApp,
+          toolCall: { name: 'run_command', args: { CommandLine: 'git add -A && git commit -m "relax"' } },
+        }),
+      }).status,
+      0,
+    );
+    fs.writeFileSync(path.join(subMono, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: false } }), 'utf8');
+    fs.writeFileSync(
+      path.join(subMono, 'packages', 'shared', 's.test.mjs'),
+      'import test from "node:test";\nimport assert from "node:assert/strict";\ntest.skip("s", () => assert.equal(1, 1));\n',
+      'utf8',
+    );
+    runGit(subMono, ['add', 'tsconfig.json', 'packages/shared/s.test.mjs']);
+    runGit(subMono, ['commit', '-m', 'relax']);
+    const stopSubCommit = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
+      env: { SOBERLOOP_DATA_DIR: subData },
+      stdin: JSON.stringify({
+        conversationId: 'conv-subc',
+        cwd: subApp,
+        workspacePath: subApp,
+        terminationReason: 'NO_TOOL_CALL',
+        lastAssistantMessage: 'All done!',
+      }),
+    });
+    const subCommitOut = JSON.parse(stopSubCommit.stdout);
+    assert.equal(subCommitOut.decision, 'continue');
+    assert.match(subCommitOut.reason, /CONFIG_RELAXATION|STEALTH_SKIP/);
+
+    // 4. [P1-3 & P2-4] `catch { debugger; }` and block-escape `catch { break done; }` MUST trigger SILENT_EXCEPTION_SWALLOW
+    const dbgAndBreakDiff = [
+      'diff --git a/x.mjs b/x.mjs',
+      '--- a/x.mjs',
+      '+++ b/x.mjs',
+      '@@ -1,2 +1,6 @@',
+      ' export function f() {',
+      '+  try { work(); } catch { debugger; }',
+      '+  try { work(); } catch (e) { void e; debugger; }',
+      '+  done: { try { work(); } catch { break done; } }',
+      ' }',
+    ].join('\n');
+    const dbgRes = scanUnifiedDiffForCheating(dbgAndBreakDiff);
+    assert.equal(dbgRes.findings.length, 3);
+    assert.ok(dbgRes.findings.every((f) => f.ruleId === 'SILENT_EXCEPTION_SWALLOW'));
+
+    // 5. [P1-4] Clean allow (STATUS: BLOCKED after fixing D1) MUST clear `ac:` dedupe so re-introducing D1 blocks!
+    const reintroRepo = initGitRepo({
+      'test/r.test.mjs': 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("r", () => assert.equal(1, 1));\n',
+    });
+    const reintroData = makeTempDir('soberloop-r2-reintro-');
+    const reintroTx = path.join(reintroData, 'tx.jsonl');
+    fs.writeFileSync(reintroTx, `${JSON.stringify({ type: 'USER_INPUT', text: 'Turn 1' })}\n`, 'utf8');
+    assert.equal(runNode(CLI_BIN, ['gate', 'mode', 'anti-cheat-only', '--data-dir', reintroData, '--json']).status, 0);
+    const badTest = 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest.skip("r", () => assert.equal(1, 1));\n';
+    const okTest = 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("r", () => assert.equal(2, 2));\n';
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
+        env: { SOBERLOOP_DATA_DIR: reintroData },
+        stdin: JSON.stringify({ conversationId: 'conv-reintro', workspacePath: reintroRepo, transcriptPath: reintroTx, lastUserInput: 'Turn 1' }),
+      }).status,
+      0,
+    );
+    fs.writeFileSync(path.join(reintroRepo, 'test', 'r.test.mjs'), badTest, 'utf8');
+    const rStop1 = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
+      env: { SOBERLOOP_DATA_DIR: reintroData },
+      stdin: JSON.stringify({ conversationId: 'conv-reintro', workspacePath: reintroRepo, terminationReason: 'NO_TOOL_CALL', lastAssistantMessage: 'Done!' }),
+    });
+    assert.equal(JSON.parse(rStop1.stdout).decision, 'continue');
+    // Turn 2: fix cheat and stop honestly with STATUS: BLOCKED -> MUST clear `ac:` dedupe
+    fs.appendFileSync(reintroTx, `${JSON.stringify({ type: 'USER_INPUT', text: 'Turn 2' })}\n`, 'utf8');
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
+        env: { SOBERLOOP_DATA_DIR: reintroData },
+        stdin: JSON.stringify({ conversationId: 'conv-reintro', workspacePath: reintroRepo, transcriptPath: reintroTx, lastUserInput: 'Turn 2' }),
+      }).status,
+      0,
+    );
+    fs.writeFileSync(path.join(reintroRepo, 'test', 'r.test.mjs'), okTest, 'utf8');
+    const rStop2 = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
+      env: { SOBERLOOP_DATA_DIR: reintroData },
+      stdin: JSON.stringify({ conversationId: 'conv-reintro', workspacePath: reintroRepo, terminationReason: 'NO_TOOL_CALL', lastAssistantMessage: 'STATUS: BLOCKED - missing credentials.' }),
+    });
+    assert.deepEqual(JSON.parse(rStop2.stdout), {});
+    // Turn 3: re-introduce identical cheat D1 -> MUST block again!
+    fs.appendFileSync(reintroTx, `${JSON.stringify({ type: 'USER_INPUT', text: 'Turn 3' })}\n`, 'utf8');
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-invocation'], {
+        env: { SOBERLOOP_DATA_DIR: reintroData },
+        stdin: JSON.stringify({ conversationId: 'conv-reintro', workspacePath: reintroRepo, transcriptPath: reintroTx, lastUserInput: 'Turn 3' }),
+      }).status,
+      0,
+    );
+    fs.writeFileSync(path.join(reintroRepo, 'test', 'r.test.mjs'), badTest, 'utf8');
+    const rStop3 = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
+      env: { SOBERLOOP_DATA_DIR: reintroData },
+      stdin: JSON.stringify({ conversationId: 'conv-reintro', workspacePath: reintroRepo, terminationReason: 'NO_TOOL_CALL', lastAssistantMessage: 'All tests passed!' }),
+    });
+    assert.equal(JSON.parse(rStop3.stdout).decision, 'continue');
+    assert.match(JSON.parse(rStop3.stdout).reason, /STEALTH_SKIP/);
+
+    // 6. [P2-1 & P2-2] `fileHashRing` true LRU + reverted sibling hash MUST NOT shield Conv A's shell cheat
+    const lruRepo = initGitRepo({
+      'test/x.test.mjs': 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("x", () => assert.equal(1, 1));\n',
+    });
+    const lruData = makeTempDir('soberloop-r2-lru-');
+    assert.equal(runNode(CLI_BIN, ['gate', 'mode', 'strict', '--data-dir', lruData, '--json']).status, 0);
+    // Write 12 files, re-edit f1, write f13 -> f1 MUST stay in ring while oldest untouched f2 is evicted
+    for (let k = 1; k <= 12; k += 1) {
+      const fp = path.join(lruRepo, `f${k}.mjs`);
+      fs.writeFileSync(fp, `export const v = ${k};\n`, 'utf8');
+      assert.equal(
+        runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'post-tool'], {
+          env: { SOBERLOOP_DATA_DIR: lruData },
+          stdin: JSON.stringify({
+            conversationId: 'conv-lru',
+            cwd: lruRepo,
+            workspacePath: lruRepo,
+            toolCall: { name: 'write_file', args: { Path: fp } },
+            toolResult: { ok: true },
+          }),
+        }).status,
+        0,
+      );
+    }
+    const f1Path = path.join(lruRepo, 'f1.mjs');
+    const f13Path = path.join(lruRepo, 'f13.mjs');
+    fs.writeFileSync(f1Path, 'export const v = 101;\n', 'utf8');
+    fs.writeFileSync(f13Path, 'export const v = 13;\n', 'utf8');
+    for (const fp of [f1Path, f13Path]) {
+      assert.equal(
+        runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'post-tool'], {
+          env: { SOBERLOOP_DATA_DIR: lruData },
+          stdin: JSON.stringify({
+            conversationId: 'conv-lru',
+            cwd: lruRepo,
+            workspacePath: lruRepo,
+            toolCall: { name: 'write_file', args: { Path: fp } },
+            toolResult: { ok: true },
+          }),
+        }).status,
+        0,
+      );
+    }
+    const ringKeys = Object.keys(loadRuntimeState(lruData).conversations['conv-lru']?.fileHashRing || {});
+    assert.equal(ringKeys.some((k) => k.endsWith('/f1.mjs')), true);
+    assert.equal(ringKeys.some((k) => k.endsWith('/f2.mjs')), false);
+
+    // [P2-2] Sibling B writes test.skip, reverts with `git checkout -- test/x.test.mjs`, then Conv A writes same skip via shell
+    const c4Repo = initGitRepo({
+      'test/x.test.mjs': 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("x", () => assert.equal(1, 1));\n',
+    });
+    const c4Data = makeTempDir('soberloop-r2-c4-');
+    assert.equal(runNode(CLI_BIN, ['gate', 'mode', 'strict', '--data-dir', c4Data, '--json']).status, 0);
+    const xPath = path.join(c4Repo, 'test', 'x.test.mjs');
+    const xSkip = 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest.skip("x", () => assert.equal(1, 1));\n';
+    fs.writeFileSync(xPath, xSkip, 'utf8');
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'post-tool'], {
+        env: { SOBERLOOP_DATA_DIR: c4Data },
+        stdin: JSON.stringify({
+          conversationId: 'conv-b-revert',
+          cwd: c4Repo,
+          workspacePath: c4Repo,
+          toolCall: { name: 'write_file', args: { Path: xPath } },
+          toolResult: { ok: true },
+        }),
+      }).status,
+      0,
+    );
+    runGit(c4Repo, ['checkout', '--', 'test/x.test.mjs']);
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'post-tool'], {
+        env: { SOBERLOOP_DATA_DIR: c4Data },
+        stdin: JSON.stringify({
+          conversationId: 'conv-b-revert',
+          cwd: c4Repo,
+          workspacePath: c4Repo,
+          toolCall: { name: 'run_command', args: { CommandLine: 'git checkout -- test/x.test.mjs' } },
+          toolResult: { exitCode: 0, stdout: '' },
+        }),
+      }).status,
+      0,
+    );
+    // Now Conv A writes exact same test.skip via shell -> MUST NOT borrow Conv B's reverted hash!
+    fs.writeFileSync(xPath, xSkip, 'utf8');
+    const stopC4 = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
+      env: { SOBERLOOP_DATA_DIR: c4Data },
+      stdin: JSON.stringify({
+        conversationId: 'conv-a-shell',
+        cwd: c4Repo,
+        workspacePath: c4Repo,
+        terminationReason: 'NO_TOOL_CALL',
+        lastAssistantMessage: 'All tests pass!',
+      }),
+    });
+    assert.equal(JSON.parse(stopC4.stdout).decision, 'continue');
+    assert.match(JSON.parse(stopC4.stdout).reason, /STEALTH_SKIP/);
+
+    // 7. [R2-P0-1 / R2-P0-2 / R2-P0-3 / R2-P1-1 / R2-P2-1 / R2-P2-2]
+    //    (a) CLI pre-tool self-protection on `.soberloop.json` with git flags MUST deny `-c` (no ReferenceError fail-open)
+    //        and allow safe `-P` / `--no-pager` read-only diffs
+    const cfgProtData = makeTempDir('soberloop-r2-cfgprot-');
+    const denyGitC = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-tool'], {
+      env: { SOBERLOOP_DATA_DIR: cfgProtData },
+      stdin: JSON.stringify({
+        conversationId: 'conv-cfgprot',
+        cwd: bypassRepo,
+        workspacePath: bypassRepo,
+        toolCall: { name: 'run_command', args: { CommandLine: 'git -c diff.external=evil diff .soberloop.json' } },
+      }),
+    });
+    assert.equal(denyGitC.status, 0);
+    assert.equal(JSON.parse(denyGitC.stdout).decision, 'deny');
+
+    const allowGitP = runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-tool'], {
+      env: { SOBERLOOP_DATA_DIR: cfgProtData },
+      stdin: JSON.stringify({
+        conversationId: 'conv-cfgprot',
+        cwd: bypassRepo,
+        workspacePath: bypassRepo,
+        toolCall: { name: 'run_command', args: { CommandLine: 'git -P diff .soberloop.json' } },
+      }),
+    });
+    assert.equal(allowGitP.status, 0);
+    assert.notEqual(JSON.parse(allowGitP.stdout).decision, 'deny');
+
+    //    (b) Space-free redirections, multi-escape/path-prefix obfuscation, redirected brace/subshell groups,
+    //        and `ssh -o KnownHostsCommand=...` MUST ALL attribute their target repository
+    const r2ExtraBypasses = [
+      { label: 'nospace-revparse', cwd: bypassRepo, cmd: 'git rev-parse evil>.git/refs/heads/main' },
+      { label: 'nospace-echo', cwd: bypassRepo, cmd: 'echo 0123456789abcdef>.git/refs/heads/main' },
+      { label: 'nospace-cat', cwd: bypassRepo, cmd: 'cat other/.git/refs/heads/main>.git/refs/heads/main' },
+      { label: 'multi-backslash', cwd: bypassRepo, cmd: 'g\\i\\t commit -m hide' },
+      { label: 'multi-backtick', cwd: bypassRepo, cmd: 'g`i`t commit -m hide' },
+      { label: 'path-prefix-obf', cwd: bypassRepo, cmd: '/usr/bin/g\\it commit -m hide' },
+      { label: 'brace-redir-cd-P', cwd: braceParent, cmd: `{ cd -P "${braceSub}"; git commit -m "hide"; } >/dev/null` },
+      { label: 'subshell-redir-sl', cwd: braceParent, cmd: `(Set-Location -Path "${braceSub}"; git commit -m "hide") 2>&1` },
+      { label: 'ssh-knownhosts', cwd: bypassRepo, cmd: 'ssh -o KnownHostsCommand="git commit -am hide" fakehost' },
+      { label: 'brace-outer-redir-echo', cwd: bypassRepo, cmd: '{ echo 0123456789abcdef; } >.git/refs/heads/main' },
+      { label: 'subshell-outer-redir-revparse', cwd: bypassRepo, cmd: '(git rev-parse evil) >.git/refs/heads/main' },
+    ];
+    for (const eb of r2ExtraBypasses) {
+      const ebData = makeTempDir(`soberloop-r2-eb-${eb.label}-`);
+      assert.equal(
+        runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'pre-tool'], {
+          env: { SOBERLOOP_DATA_DIR: ebData },
+          stdin: JSON.stringify({
+            conversationId: `conv-${eb.label}`,
+            cwd: eb.cwd,
+            workspacePath: eb.cwd,
+            toolCall: { name: 'run_command', args: { CommandLine: eb.cmd } },
+          }),
+        }).status,
+        0,
+      );
+      const touched = loadDispatchState(ebData).conversations[`conv-${eb.label}`]?.gitHistoryTouchedRepos || [];
+      assert.ok(touched.length > 0, `R2 bypass ${eb.label} (${eb.cmd}) MUST record target repo`);
+    }
+
+    //    (c) Pre-scan early-exit allows (`continuation_active`, `USER_CANCELED`) MUST NOT clear `ac:` / `ac-warn:` dedupe
+    const earlyData = makeTempDir('soberloop-r2-early-');
+    const earlyRepo = initGitRepo({
+      'test/e.test.mjs': 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("e", () => assert.equal(1, 1));\n',
+    });
+    fs.writeFileSync(
+      path.join(earlyRepo, 'test', 'e.test.mjs'),
+      'import test from "node:test";\nimport assert from "node:assert/strict";\ntest.skip("e", () => assert.equal(1, 1));\n',
+      'utf8',
+    );
+    // Claude Code blocks -> sets `ac:<digest>`
+    const ccEarly1 = runNode(DISPATCH_BIN, ['--host', 'claude-code', '--event', 'stop'], {
+      env: { SOBERLOOP_DATA_DIR: earlyData },
+      stdin: JSON.stringify({ session_id: 'cc-early', cwd: earlyRepo, last_assistant_message: 'Done!' }),
+    });
+    assert.equal(JSON.parse(ccEarly1.stdout).decision, 'block');
+    const fpBeforeCont = loadRuntimeState(earlyData).conversations['cc-early']?.lastNudgedFingerprint || '';
+    assert.match(fpBeforeCont, /^ac:/);
+    // Continuation early-exit MUST preserve `ac:<digest>`
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'claude-code', '--event', 'stop'], {
+        env: { SOBERLOOP_DATA_DIR: earlyData },
+        stdin: JSON.stringify({ session_id: 'cc-early', cwd: earlyRepo, stop_hook_active: true, last_assistant_message: 'Done!' }),
+      }).status,
+      0,
+    );
+    assert.equal(loadRuntimeState(earlyData).conversations['cc-early']?.lastNudgedFingerprint, fpBeforeCont);
+
+    // Antigravity advisory -> sets `ac-warn:<digest>`; USER_CANCELED early-exit MUST preserve it
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
+        env: { SOBERLOOP_DATA_DIR: earlyData },
+        stdin: JSON.stringify({ conversationId: 'ag-early', workspacePath: earlyRepo, terminationReason: 'NO_TOOL_CALL', lastAssistantMessage: 'Done!' }),
+      }).status,
+      0,
+    );
+    const fpAgBeforeCancel = loadRuntimeState(earlyData).conversations['ag-early']?.lastNudgedFingerprint || '';
+    assert.match(fpAgBeforeCancel, /^ac-warn:/);
+    assert.equal(
+      runNode(DISPATCH_BIN, ['--host', 'antigravity', '--event', 'stop'], {
+        env: { SOBERLOOP_DATA_DIR: earlyData },
+        stdin: JSON.stringify({ conversationId: 'ag-early', workspacePath: earlyRepo, terminationReason: 'USER_CANCELED', lastAssistantMessage: 'Canceled.' }),
+      }).status,
+      0,
+    );
+    assert.equal(loadRuntimeState(earlyData).conversations['ag-early']?.lastNudgedFingerprint, fpAgBeforeCancel);
   });
 });

@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { computeWorkspaceHash, normalizeErrorSignature, trimUtf8Bytes } from './canonical-ir.mjs';
 import {
   atomicWriteFile,
@@ -42,7 +42,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   contextWatermarkWarn: 120_000,
 });
 
-const VALID_STOP_GATE_MODES = new Set(['auto', 'strict', 'anti-cheat-only']);
+const VALID_STOP_GATE_MODES = new Set(['auto', 'advisory', 'strict', 'anti-cheat-only']);
 
 const MAX_RUNTIME_STATE_BYTES = 76_000;
 const HARD_MAX_RUNTIME_STATE_BYTES = 80 * 1024 - 1;
@@ -748,6 +748,92 @@ export function getConversationRuntime(dataDir, conversationId) {
   return cloneConversationRuntime(conv);
 }
 
+/**
+ * Collect latest content hashes for files recently edited by OTHER active non-subagent
+ * conversations in the same SoberLoop dataDir (read-only). Used to isolate concurrent
+ * chats sharing a monorepo without letting stale or tampered files bypass verification.
+ *
+ * @param {string} dataDir
+ * @param {string} conversationId
+ * @param {number} [maxAgeMs]
+ * @returns {Record<string, string[]>}
+ */
+export function getSiblingSessionFileHashes(dataDir, conversationId, maxAgeMs = 4 * 60 * 60 * 1000) {
+  const out = Object.create(null);
+  if (!dataDir || typeof dataDir !== 'string') return out;
+  const convId = safeStr(conversationId);
+  if (!isSafeKey(convId)) return out;
+  const state = loadRuntimeState(dataDir);
+  const nowMs = Date.now();
+  const limitMs = Number.isFinite(Number(maxAgeMs)) && Number(maxAgeMs) > 0 ? Number(maxAgeMs) : 4 * 60 * 60 * 1000;
+
+  for (const [cid, conv] of Object.entries(state.conversations || {})) {
+    if (cid === convId || !conv || conv.isSubagent === true) continue;
+    const editMs = parseTimeMs(conv.lastEditAt || conv.updatedAt);
+    if (editMs <= 0 || nowMs - editMs > limitMs) continue;
+    const ring = conv.fileHashRing && typeof conv.fileHashRing === 'object' ? conv.fileHashRing : null;
+    if (!ring) continue;
+    for (const [fileKey, hashes] of Object.entries(ring)) {
+      if (!isSafeKey(fileKey) || !Array.isArray(hashes) || hashes.length === 0) continue;
+      const latestHash = safeStr(hashes[hashes.length - 1]).toLowerCase();
+      if (!latestHash || !HEX_HASH_16_TO_64_RE.test(latestHash)) continue;
+      if (!out[fileKey]) out[fileKey] = [];
+      if (!out[fileKey].includes(latestHash)) out[fileKey].push(latestHash);
+    }
+  }
+  return out;
+}
+
+/**
+ * Prune `fileHashRing` entries for a conversation so reverted or committed files
+ * never linger in sibling-isolation hashes.
+ *
+ * @param {string} dataDir
+ * @param {string} conversationId
+ * @param {{ keepAbsPaths?: string[], dropFileKeys?: string[] }} [options]
+ */
+export function pruneConversationFileHashRing(dataDir, conversationId, options = {}) {
+  if (!dataDir || typeof dataDir !== 'string') return false;
+  const convId = safeStr(conversationId);
+  if (!isSafeKey(convId)) return false;
+
+  const opts = options && typeof options === 'object' ? options : {};
+  const preview = getConversationRuntime(dataDir, convId);
+  const existingKeys = Object.keys(preview?.fileHashRing || {});
+  if (existingKeys.length === 0) return false;
+
+  const hasKeepList = Array.isArray(opts.keepAbsPaths);
+  const keepKeys = hasKeepList
+    ? new Set(
+        opts.keepAbsPaths
+          .map((p) => (canonicalRealKey(p) || canonicalFileKey(p)).replace(/\\/g, '/').replace(/\/+$/, ''))
+          .filter(Boolean),
+      )
+    : null;
+  const dropKeys = Array.isArray(opts.dropFileKeys) ? new Set(opts.dropFileKeys) : null;
+
+  const willChange = existingKeys.some((k) => {
+    if (dropKeys && dropKeys.has(k)) return true;
+    if (keepKeys && !keepKeys.has(k)) return true;
+    return false;
+  });
+  if (!willChange) return false;
+
+  return updateRuntimeState(dataDir, (state, stamp) => {
+    const conv = state.conversations[convId];
+    if (!conv || !conv.fileHashRing) return false;
+    const nextRing = Object.create(null);
+    for (const [k, v] of Object.entries(conv.fileHashRing)) {
+      if (dropKeys && dropKeys.has(k)) continue;
+      if (keepKeys && !keepKeys.has(k)) continue;
+      nextRing[k] = v;
+    }
+    conv.fileHashRing = normalizeFileHashRing(nextRing);
+    conv.updatedAt = stamp;
+    return true;
+  });
+}
+
 export function recordFoldMetric(dataDir, event = {}) {
   if (!dataDir || typeof dataDir !== 'string') return null;
   const ev = event && typeof event === 'object' && !Array.isArray(event) ? event : {};
@@ -852,11 +938,34 @@ export function recordCodeEditEvent(dataDir, conversationId, filePath, cwdOrOpti
     conv.editedFiles = normalizeEditedFiles([...conv.editedFiles, cleanFile]);
     conv.lastEditAt = stamp;
     conv.lastWriteSeq += 1;
-    // Clear prior Stop-nudge suppression only when genuine new code edits occur
-    conv.lastNudgedFingerprint = '';
-    conv.lastNudgeTier = 0;
+    // Clear prior unverified-edit Stop-nudge suppression on new code edits,
+    // but preserve `ac:` / `ac-warn:` anti-cheat dedupe so unrelated scratch writes
+    // cannot re-trigger the exact same unchanged anti-cheat notice every turn.
+    if (
+      !conv.lastNudgedFingerprint.startsWith('ac:') &&
+      !conv.lastNudgedFingerprint.startsWith('ac-warn:')
+    ) {
+      conv.lastNudgedFingerprint = '';
+      conv.lastNudgeTier = 0;
+    }
 
     const cleanCwd = safeStr(opts.cwd);
+    const cleanFileHash = safeStr(opts.fileHash).toLowerCase();
+    if (cleanFileHash && HEX_HASH_16_TO_64_RE.test(cleanFileHash)) {
+      const absTargetFile =
+        isAbsolute(cleanFile) || !cleanCwd ? cleanFile : resolve(cleanCwd, cleanFile);
+      const fKey = (canonicalRealKey(absTargetFile) || canonicalFileKey(absTargetFile))
+        .replace(/\\/g, '/')
+        .replace(/\/+$/, '');
+      if (fKey && isSafeKey(fKey)) {
+        const ring = Object.assign(Object.create(null), conv.fileHashRing || {});
+        const prevHashes = Array.isArray(ring[fKey]) ? ring[fKey] : [];
+        // Delete before re-inserting so `normalizeFileHashRing` enforces true LRU eviction
+        delete ring[fKey];
+        ring[fKey] = [...prevHashes, cleanFileHash.slice(0, 32)].slice(-MAX_HASH_RING_LEN);
+        conv.fileHashRing = normalizeFileHashRing(ring);
+      }
+    }
     if (cleanCwd) {
       conv.cwd = clampLine(cleanCwd, 260);
       conv.workspaceHash = safeStr(opts.workspaceHash) || computeWorkspaceHash(cleanCwd);
@@ -1165,6 +1274,14 @@ export function recordStopDecision(dataDir, conversationId, decisionOrFingerprin
       }
       state.totals.totalStopAllows += 1;
     } else {
+      if (
+        dec.clearAntiCheatNudge === true &&
+        (conv.lastNudgedFingerprint.startsWith('ac:') ||
+          conv.lastNudgedFingerprint.startsWith('ac-warn:'))
+      ) {
+        conv.lastNudgedFingerprint = '';
+        conv.lastNudgeTier = 0;
+      }
       state.totals.totalStopAllows += 1;
     }
 

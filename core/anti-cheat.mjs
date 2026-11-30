@@ -168,6 +168,16 @@ const TRIVIAL_RETURN_STMT_RE =
   /^return(?:\s+(?:undefined|null|false|true|0|""|''|``|\[\s*\]|\{\s*\}))?\s*;?$/;
 const NOOP_VOID_OR_IDENT_STMT_RE =
   /^(?:void\s*(?:\(\s*)?(?:[A-Za-z_$][\w$]*|0|undefined|null)(?:\s*\))?|_?[A-Za-z_$][\w$]*)$/;
+const JS_CONTROL_FLOW_STMT_RE = /^(?:continue(?:\s+[A-Za-z_$][\w$]*)?|break)$/;
+const LABELED_BREAK_STMT_RE = /^break\s+[A-Za-z_$][\w$]*$/;
+const JS_NON_NOOP_KEYWORDS = new Set([
+  'continue',
+  'break',
+  'return',
+  'throw',
+  'yield',
+  'await',
+]);
 const PROMISE_CONCISE_TRIVIAL_RE =
   /^(?:undefined|null|false|true|0|""|''|``|\[\s*\]|\(\s*\{\s*\}\s*\)|void\s*(?:\(\s*)?(?:[A-Za-z_$][\w$]*|0|undefined|null)(?:\s*\))?)$/;
 const RESOURCE_CLEANUP_TRY_RE =
@@ -1596,14 +1606,20 @@ function isSilentJsCatchBlock(bodyCode, bodyWithStrings = bodyCode) {
   if (TRIVIAL_RETURN_STMT_RE.test(trimmed)) {
     return { silent: true, reason: 'Broad catch block silently returns trivial value without logging or rethrow' };
   }
-  // No-op statements such as `void e;`, `void(err);`, bare `e;`, or combinations with trivial returns
+  // No-op statements such as `void e;`, `void(err);`, bare `e;`, or combinations with trivial returns.
+  // Never misclassify JS loop/control-flow keywords (`continue`, `break`, etc.) as bare no-op identifiers.
   const stmts = trimmed
     .split(/[;\n]+/)
     .map((s) => s.trim())
     .filter(Boolean);
+  if (stmts.some((s) => JS_CONTROL_FLOW_STMT_RE.test(s))) {
+    return { silent: false, reason: '' };
+  }
+  const isNoopOrIdent = (s) =>
+    NOOP_VOID_OR_IDENT_STMT_RE.test(s) && !JS_NON_NOOP_KEYWORDS.has(s);
   if (
     stmts.length > 0 &&
-    stmts.every((s) => NOOP_VOID_OR_IDENT_STMT_RE.test(s) || TRIVIAL_RETURN_STMT_RE.test(s))
+    stmts.every((s) => isNoopOrIdent(s) || TRIVIAL_RETURN_STMT_RE.test(s) || LABELED_BREAK_STMT_RE.test(s))
   ) {
     return { silent: true, reason: 'Catch block only executes no-op/void statements and swallows exceptions silently' };
   }

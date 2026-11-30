@@ -25,6 +25,7 @@ import { evaluateErrorLoop } from '../core/rot-probes.mjs';
 import {
   enqueueFeedback,
   getConversationRuntime,
+  getSiblingSessionFileHashes,
   loadConfig,
   loadRepoBaselineSnapshots,
   recordErrorOccurrence,
@@ -202,6 +203,7 @@ export function runFoldWrapper(argv, io = {}) {
     try {
       const preConv = getConversationRuntime(dataDir, convId);
       const preBaselineDirtyByRepo = loadRepoBaselineSnapshots(dataDir, convId);
+      const preSiblingFileHashes = getSiblingSessionFileHashes(dataDir, convId);
       const preProjectRoot = resolveProjectRootForFiles(preConv?.editedFiles || [], cwd);
       const preWsInfo = computeWorkspaceCodeFingerprint(
         preProjectRoot,
@@ -209,6 +211,7 @@ export function runFoldWrapper(argv, io = {}) {
         cwd,
         null,
         preBaselineDirtyByRepo,
+        { siblingFileHashes: preSiblingFileHashes },
       );
       preSnapshot = {
         projectRoot: preProjectRoot || '',
@@ -345,6 +348,7 @@ export function runFoldWrapper(argv, io = {}) {
       cwd,
       editedFiles: convState?.editedFiles || [],
       baselineDirtyByRepo,
+      siblingFileHashes: convId ? getSiblingSessionFileHashes(dataDir, convId) : null,
       projectConfig,
       runAntiCheat: config.antiCheatEnabled !== false,
       antiCheatOptions: {
@@ -356,12 +360,14 @@ export function runFoldWrapper(argv, io = {}) {
     if (outcome.isVerification) {
       if (convId) {
         if (outcome.verified) {
+          const postSiblingFileHashes = getSiblingSessionFileHashes(dataDir, convId);
           const wsInfo = computeWorkspaceCodeFingerprint(
             projectRoot,
             convState?.editedFiles || [],
             cwd,
             null,
             baselineDirtyByRepo,
+            { siblingFileHashes: postSiblingFileHashes },
           );
           const postWriteSeq = Number(convState?.lastWriteSeq || 0);
           const preRootKey = preSnapshot?.projectRoot

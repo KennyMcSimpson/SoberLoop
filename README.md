@@ -216,7 +216,7 @@ See [`benchmarks/greenwash/README.md`](benchmarks/greenwash/README.md) for the f
 | `soberloop doctor [--json]` | `/soberloop doctor` | 100% read-only runtime, `<80 KB` storage, 64-slot ring, and 5-host check |
 | `soberloop status [--cwd <dir>] [--json]` | `/soberloop status` | Active toggles, `/pin` count, Git verification state, and totals |
 | `soberloop stats [--svg <path>] [--theme dark\|light]` | `/soberloop stats` / `/gate stats` | Cumulative token savings, fake greens blocked, relays, and SVG card export |
-| `soberloop gate <status\|on\|off\|mode\|check>` | `/gate` | Toggle folding/Stop gate, set Stop mode (`auto\|strict\|anti-cheat-only`), or run `<15ms` anti-cheat check (exits `2` on cheat) |
+| `soberloop gate <status\|on\|off\|mode\|check>` | `/gate` | Toggle folding/Stop gate, set Stop mode (`auto\|advisory\|anti-cheat-only\|strict`), or run `<15ms` anti-cheat check (exits `2` on cheat) |
 | `soberloop logs [--limit N] [--fail-only]` | `/gate logs` | Inspect 16 fail-protected + 48 normal lossless archive slots with line ranges |
 | `soberloop pin <list\|add\|supersede\|remove>` | `/pin` | Manage workspace human-owned invariants ledger with audit trail |
 | `soberloop fork [--plan\|--go] [--budget N] [--up-to N] [--target <dir>]` | `/fork` | Compile 4k-8k Clean Relay v2 handoff, publish Pending Slot, or launch Antigravity session |
