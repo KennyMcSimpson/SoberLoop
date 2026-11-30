@@ -2,6 +2,25 @@
 
 All notable changes to **SoberLoop** are documented in this file.
 
+## [0.1.2] - 2026-12-01
+
+### Added
+- **Non-Repeating `advisory` Stop Gate Mode for Antigravity**:
+  - Added explicit `advisory` mode to `stopGateMode` (`auto` | `advisory` | `anti-cheat-only` | `strict`) and CLI `soberloop gate mode [mode]`.
+  - Under `auto`, Antigravity now resolves to `advisory` — guaranteeing `Stop` never emits `decision: "continue"` after a reply has already rendered, while continuing to surface instant `PostToolUse` fake-green alerts and one-time 0-token `user_markdown` Stop warnings. Claude Code, Codex CLI, Gemini CLI, and Cursor keep `strict` by default.
+- **Shared-Monorepo External Commit Attribution & Hash-Bound Sibling Session Isolation**:
+  - Tracked per-session Git history mutation targets (`gitHistoryTouchedRepos`) and tool-edited file overlaps so concurrent commits by other agents in a shared monorepo never blame unrelated conversations (including read-only chats, nested `-C` / `Set-Location` repos, `ssh`, and clean `git pull` syncs), while blocking obfuscated/flag/redirection bypasses (`--work-tree`, unknown global flags, `git config`/`--ext-diff`, `fetch --update-head-ok`, space-free and outer-group `.git` redirections, `g\i\t` / ``g`i`t`` escapes, and `ssh -o ProxyCommand/KnownHostsCommand`).
+  - Isolated concurrent sibling conversations' uncommitted edits via SHA-256 content-hash verification (`fileHashRing` with true LRU eviction, staged-index exclusion, and automatic stale-hash pruning on revert/commit/clean Stop).
+
+### Fixed
+- **Duplicate-Reply Prompt & Anti-Cheat Dedupe**:
+  - Removed instructions telling models to repeat prior replies from opt-in blocking Stop prompts.
+  - Decoupled anti-cheat nudge fingerprints (`ac-warn:<digest>` / `ac:<digest>`) from unrelated code-file edits and preserved them across pre-scan early exits (`continuation_active`, `USER_CANCELED`), clearing them only after verified clean scans.
+- **Monorepo Subdir Scoping, Non-Code Anchoring & Loop `catch` False Positives**:
+  - Scoped monorepo subdirectory anti-cheat scans and dirty `.soberloop.json` checks accurately (preserving ancestor locked configs and self-committed repo changes while excluding unrelated sibling packages).
+  - Stopped non-code `write_file` / `edit_file` calls (such as Markdown tickets) from anchoring parent monorepos into `baselineHeadByRepo`.
+  - Stopped misclassifying loop control flow (`catch { continue; }`, unlabeled `catch { break; }`) as silent no-op swallows while continuing to catch `catch {}`, `catch { debugger; }`, and block-escape `catch { break label; }`.
+
 ## [0.1.1] - 2026-11-29
 
 ### Added

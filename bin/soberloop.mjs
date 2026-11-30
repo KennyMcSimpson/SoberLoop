@@ -158,7 +158,7 @@ const VALUE_FLAGS = new Set([
 
 function readPackageVersion() {
   const pkg = readJsonSafe(join(PLUGIN_ROOT, 'package.json'), null);
-  return typeof pkg?.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.1.1';
+  return typeof pkg?.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.1.2';
 }
 
 const VERSION = readPackageVersion();

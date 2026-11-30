@@ -1,6 +1,6 @@
 {
   "name": "soberloop",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Zero-LLM runtime hygiene for AI coding agents: fold noisy outputs, block fake green builds, preserve invariants, and relay clean 4k-8k context across sessions — plus GreenwashBench.",
   "type": "module",
   "license": "MIT",
